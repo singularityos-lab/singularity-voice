@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 using Singularity.Widgets;
 
 namespace Singularity.Apps.Voice {
@@ -45,7 +45,7 @@ namespace Singularity.Apps.Voice {
             title.label = recording.title;
             subtitle.label = recording.short_date_text();
             length.label = Timecode.format(recording.duration);
-            update_property(Gtk.AccessibleProperty.LABEL,
+            update_property(Sit.AccessibleProperty.LABEL,
                 "%s, %s, %s".printf(recording.title, recording.date_text(), Timecode.format(recording.duration)), -1);
         }
     }
@@ -1052,7 +1052,7 @@ namespace Singularity.Apps.Voice {
                 var file = yield dialog.save(this, null);
                 if (file != null) export_recording(recording, format, file.get_path());
             } catch (Error e) {
-                if (!(e is Gtk.DialogError.DISMISSED)) show_error(_("The Recording Could Not Be Exported"), e.message);
+                if (!(e is Sit.DialogError.DISMISSED)) show_error(_("The Recording Could Not Be Exported"), e.message);
             }
         }
 
@@ -1122,7 +1122,7 @@ namespace Singularity.Apps.Voice {
                 try {
                     launcher.open_containing_folder.end(res);
                 } catch (Error e) {
-                    if (!(e is Gtk.DialogError.DISMISSED)) show_error(_("The Folder Could Not Be Opened"), e.message);
+                    if (!(e is Sit.DialogError.DISMISSED)) show_error(_("The Folder Could Not Be Opened"), e.message);
                 }
             });
         }

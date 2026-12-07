@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 
 namespace Singularity.Apps.Voice {
 
@@ -79,7 +79,7 @@ namespace Singularity.Apps.Voice {
         }
 
         private void update_accessible_state() {
-            update_property(Gtk.AccessibleProperty.LABEL, _("Waveform"), -1);
+            update_property(Sit.AccessibleProperty.LABEL, _("Waveform"), -1);
         }
 
         public void set_peaks(float[] values) {
@@ -147,7 +147,7 @@ namespace Singularity.Apps.Voice {
             return color;
         }
 
-        private void fill_bars(Gtk.Snapshot snapshot, float[] values, int from, int to, float x0, float mid, float half, Gdk.RGBA color) {
+        private void fill_bars(Sit.Snapshot snapshot, float[] values, int from, int to, float x0, float mid, float half, Gdk.RGBA color) {
             if (to <= from) return;
             var builder = new Gsk.PathBuilder();
             for (int i = from; i < to; i++) {
@@ -161,7 +161,7 @@ namespace Singularity.Apps.Voice {
             snapshot.append_fill(builder.to_path(), Gsk.FillRule.WINDING, color);
         }
 
-        public override void snapshot(Gtk.Snapshot snapshot) {
+        public override void snapshot(Sit.Snapshot snapshot) {
             float w = get_width();
             float h = get_height();
             if (w <= 0 || h <= 0) return;
