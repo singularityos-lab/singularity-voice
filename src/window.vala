@@ -148,7 +148,7 @@ namespace Singularity.Apps.Voice {
             no_results.compact = true;
             no_results.icon_name = "system-search";
             no_results.title = _("No Results");
-            no_results.description = _("Try another name, or a word said in a transcript.");
+            no_results.description = _("Search names or transcript words.");
             no_results.visible = false;
             sidebar.box.append(no_results);
             animator = new Singularity.Animation.ListAnimator(list);
@@ -374,7 +374,7 @@ namespace Singularity.Apps.Voice {
             hint.compact = true;
             hint.icon_name = "audio-x-generic";
             hint.title = _("No Recordings Yet");
-            hint.description = _("Your recordings appear here, newest first.");
+            hint.description = "";
             recent_empty = new Box(Orientation.VERTICAL, 0);
             recent_empty.add_css_class("welcome-page-list");
             recent_empty.append(hint);
@@ -461,7 +461,7 @@ namespace Singularity.Apps.Voice {
             welcome = new WelcomePage();
             welcome.app_icon_name = "dev.sinty.voice";
             welcome.title = _("Recorder");
-            welcome.subtitle = _("Record voice notes, lectures and meetings, then trim, export and share them.");
+            welcome.subtitle = _("Record, trim, export and share voice notes, lectures and meetings.");
             welcome.add_action_with_caption("media-record", _("New Recording"),
                 _("Start recording from the selected microphone"), "Ctrl+R", () => start_recording());
             welcome.add_action("audio-input-microphone", _("Choose a Microphone"),
@@ -750,7 +750,7 @@ namespace Singularity.Apps.Voice {
         private void confirm_discard() {
             if (recorder.state == RecorderState.IDLE) return;
             var dlg = new ConfirmDialog(app, _("Discard This Recording?"), "user-trash-symbolic",
-                _("What was recorded so far will be lost."), _("Discard"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
+                _("Discards the recording so far."), _("Discard"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
             dlg.set_secondary(_("Save"), ConfirmDialog.ActionStyle.SUGGESTED);
             dlg.transient_for = this;
             dlg.modal = true;
@@ -809,7 +809,7 @@ namespace Singularity.Apps.Voice {
         public void open_moment(string id, int seconds) {
             var recording = library.find(id);
             if (recording == null) {
-                add_toast(new Toast(_("This recording is no longer in Recorder")));
+                add_toast(new Toast(_("Recording deleted")));
                 return;
             }
             show_recording(recording);
@@ -855,7 +855,7 @@ namespace Singularity.Apps.Voice {
                 transcribe_row.subtitle = _("Transcribing on this computer…");
                 transcribe_button.sensitive = false;
             } else if (transcriber == null) {
-                transcribe_row.subtitle = _("Transcription is not available on this system");
+                transcribe_row.subtitle = _("Transcription unavailable");
                 transcribe_button.sensitive = false;
             } else {
                 transcribe_row.subtitle = _("Turn the speech into text on this computer");
@@ -934,7 +934,7 @@ namespace Singularity.Apps.Voice {
             int64 shown = range.end / tenth * tenth - range.start / tenth * tenth;
             int64 left = trim_mode == TrimMode.KEEP ? shown : range.duration - shown;
             trim_result.label = range.changes_anything(trim_mode)
-                ? _("The recording will be %s long").printf(Timecode.format(left, true))
+                ? _("New length: %s").printf(Timecode.format(left, true))
                 : _("Select the part to keep or remove");
             var apply = trim_buttons.get_last_child();
             var copy = apply.get_prev_sibling();
@@ -976,10 +976,10 @@ namespace Singularity.Apps.Voice {
             if (result.ok && result.duration <= 0) {
                 FileUtils.unlink(target);
                 result.ok = false;
-                result.error = _("Nothing would be left of the recording");
+                result.error = _("This would remove the whole recording");
             }
             if (!result.ok) {
-                if (result.error != null) show_error(_("The Recording Could Not Be Trimmed"), result.error);
+                if (result.error != null) show_error(_("Can't Trim the Recording"), result.error);
                 show_recording(recording);
                 return;
             }
@@ -994,7 +994,7 @@ namespace Singularity.Apps.Voice {
                 library.replace_audio(recording, target, result.duration, result.peaks);
             } catch (Error e) {
                 FileUtils.unlink(target);
-                show_error(_("The Recording Could Not Be Trimmed"), e.message);
+                show_error(_("Can't Trim the Recording"), e.message);
             }
             range = null;
             current = null;
@@ -1052,7 +1052,7 @@ namespace Singularity.Apps.Voice {
                 var file = yield dialog.save(this, null);
                 if (file != null) export_recording(recording, format, file.get_path());
             } catch (Error e) {
-                if (!(e is Gtk.DialogError.DISMISSED)) show_error(_("The Recording Could Not Be Exported"), e.message);
+                if (!(e is Gtk.DialogError.DISMISSED)) show_error(_("Can't Export the Recording"), e.message);
             }
         }
 
@@ -1080,7 +1080,7 @@ namespace Singularity.Apps.Voice {
                 done.button_clicked.connect(() => reveal_file(File.new_for_path(path)));
                 add_toast(done);
             } else if (result.error != null) {
-                show_error(_("The Recording Could Not Be Exported"), result.error);
+                show_error(_("Can't Export the Recording"), result.error);
             }
         }
 
@@ -1122,7 +1122,7 @@ namespace Singularity.Apps.Voice {
                 try {
                     launcher.open_containing_folder.end(res);
                 } catch (Error e) {
-                    if (!(e is Gtk.DialogError.DISMISSED)) show_error(_("The Folder Could Not Be Opened"), e.message);
+                    if (!(e is Gtk.DialogError.DISMISSED)) show_error(_("Can't Open the Folder"), e.message);
                 }
             });
         }
@@ -1289,7 +1289,7 @@ namespace Singularity.Apps.Voice {
         private void confirm_delete(Recording? recording) {
             if (recording == null) return;
             var dlg = new ConfirmDialog(app, _("Delete “%s”?").printf(recording.title), "user-trash-symbolic",
-                _("The recording is moved to the trash."), _("Delete"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
+                _("Moves the recording to the trash."), _("Delete"), ConfirmDialog.ActionStyle.DESTRUCTIVE);
             dlg.transient_for = this;
             dlg.modal = true;
             dlg.response.connect((r) => {
@@ -1326,7 +1326,7 @@ namespace Singularity.Apps.Voice {
             string wav = Path.build_filename(dir, "speech-%s.wav".printf(recording.id));
             var convert = new Transcoder();
             var result = yield convert.run(recording.file(library), wav, ExportFormat.speech(), {}, recording.duration);
-            string? error = result.ok ? null : (result.error ?? _("The recording could not be read"));
+            string? error = result.ok ? null : (result.error ?? _("Can't read the recording"));
             if (result.ok) {
                 try {
                     string language = app.settings.get_string("transcription-language");
@@ -1341,7 +1341,7 @@ namespace Singularity.Apps.Voice {
             transcribing = null;
             sync();
             if (current == recording) sync_transcript();
-            if (error != null) show_error(_("The Recording Could Not Be Transcribed"), error);
+            if (error != null) show_error(_("Can't Transcribe the Recording"), error);
         }
 
         private void show_error(string title, string message) {
