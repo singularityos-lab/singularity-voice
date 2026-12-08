@@ -123,7 +123,7 @@ namespace Singularity.Apps.Voice {
                 if (element != null) return element;
             }
             var auto = Gst.ElementFactory.make("autoaudiosrc", null);
-            if (auto == null) throw new IOError.NOT_SUPPORTED(_("No audio input is available on this system"));
+            if (auto == null) throw new IOError.NOT_SUPPORTED(_("No audio input"));
             return auto;
         }
 
@@ -153,7 +153,7 @@ namespace Singularity.Apps.Voice {
             bin.get_by_name("out").set("location", target);
             pipeline = new Gst.Pipeline("voice-recorder");
             pipeline.add_many(source, tail);
-            if (!source.link(tail)) throw new IOError.FAILED(_("The audio input cannot be used"));
+            if (!source.link(tail)) throw new IOError.FAILED(_("Audio input unusable"));
             path = target;
             peaks = {};
             elapsed = 0;
@@ -162,7 +162,7 @@ namespace Singularity.Apps.Voice {
             if (pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE) {
                 teardown();
                 FileUtils.unlink(target);
-                throw new IOError.FAILED(_("The audio input cannot be opened"));
+                throw new IOError.FAILED(_("Can't open the audio input"));
             }
             entry = tail.get_static_pad("sink");
             gate = new VoiceGateC.Gate(entry);
@@ -387,7 +387,7 @@ namespace Singularity.Apps.Voice {
                     var message = encode.get_bus().timed_pop_filtered(60 * Gst.SECOND, Gst.MessageType.EOS | Gst.MessageType.ERROR);
                     encode.set_state(Gst.State.NULL);
                     if (message == null || message.type == Gst.MessageType.ERROR) {
-                        string text = _("The file could not be written");
+                        string text = _("Can't write the file");
                         if (message != null) {
                             Error error;
                             string debug;
