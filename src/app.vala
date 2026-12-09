@@ -35,7 +35,7 @@ namespace Singularity.Apps.Voice {
             Gst.init(ref gst_args);
             var provider = new Sit.CssProvider();
             provider.load_from_string(CSS);
-            Sit.StyleContext.add_provider_for_display(Gdk.Display.get_default(), provider,
+            Sit.StyleContext.add_provider_for_display(Sit.Display.get_default(), provider,
                 Sit.STYLE_PROVIDER_PRIORITY_USER + 1);
             settings = new GLib.Settings("dev.sinty.voice");
             library = new Library();

@@ -56,19 +56,19 @@ namespace Singularity.Apps.Voice {
 
             var keys = new EventControllerKey();
             keys.key_pressed.connect((keyval, code, state) => {
-                if (mode == WaveMode.TRIM && range != null && (keyval == Gdk.Key.Left || keyval == Gdk.Key.Right)) {
-                    int64 delta = (keyval == Gdk.Key.Left ? -1 : 1) * NS_PER_SECOND / 2;
-                    if ((state & Gdk.ModifierType.SHIFT_MASK) != 0) range.move_end(range.end + delta);
+                if (mode == WaveMode.TRIM && range != null && (keyval == Sit.Key.Left || keyval == Sit.Key.Right)) {
+                    int64 delta = (keyval == Sit.Key.Left ? -1 : 1) * NS_PER_SECOND / 2;
+                    if ((state & Sit.ModifierType.SHIFT_MASK) != 0) range.move_end(range.end + delta);
                     else range.move_start(range.start + delta);
                     return true;
                 }
                 if (mode != WaveMode.PLAYBACK || duration <= 0) return false;
                 int64 step = NS_PER_SECOND * 5;
-                if (keyval == Gdk.Key.Left) {
+                if (keyval == Sit.Key.Left) {
                     seek_requested(int64.max(position - step, 0));
                     return true;
                 }
-                if (keyval == Gdk.Key.Right) {
+                if (keyval == Sit.Key.Right) {
                     seek_requested(int64.min(position + step, duration));
                     return true;
                 }
@@ -140,25 +140,25 @@ namespace Singularity.Apps.Voice {
             }
         }
 
-        private static Gdk.RGBA rgba(string hex, float alpha = 1f) {
-            var color = Gdk.RGBA();
+        private static Sit.RGBA rgba(string hex, float alpha = 1f) {
+            var color = Sit.RGBA();
             color.parse(hex);
             color.alpha = alpha;
             return color;
         }
 
-        private void fill_bars(Sit.Snapshot snapshot, float[] values, int from, int to, float x0, float mid, float half, Gdk.RGBA color) {
+        private void fill_bars(Sit.Snapshot snapshot, float[] values, int from, int to, float x0, float mid, float half, Sit.RGBA color) {
             if (to <= from) return;
-            var builder = new Gsk.PathBuilder();
+            var builder = new Sit.PathBuilder();
             for (int i = from; i < to; i++) {
                 float h = float.max(values[i] * half, 1.5f);
                 float x = x0 + i * (BAR + GAP);
                 var rect = Graphene.Rect().init(x, mid - h, BAR, h * 2);
-                var rounded = Gsk.RoundedRect();
+                var rounded = Sit.RoundedRect();
                 rounded.init_from_rect(rect, BAR / 2);
                 builder.add_rounded_rect(rounded);
             }
-            snapshot.append_fill(builder.to_path(), Gsk.FillRule.WINDING, color);
+            snapshot.append_fill(builder.to_path(), Sit.FillRule.WINDING, color);
         }
 
         public override void snapshot(Sit.Snapshot snapshot) {
@@ -221,12 +221,12 @@ namespace Singularity.Apps.Voice {
             foreach (float x in new float[] { xa, xb }) {
                 float cx = x.clamp(8, w - 8);
                 snapshot.append_color(handle_color, Graphene.Rect().init(cx - 1.5f, 0, 3, h));
-                var rim = Gsk.RoundedRect();
+                var rim = Sit.RoundedRect();
                 rim.init_from_rect(Graphene.Rect().init(cx - 8, mid - 16, 16, 32), 8);
                 snapshot.push_rounded_clip(rim);
                 snapshot.append_color(rgba("#ffffff"), rim.bounds);
                 snapshot.pop();
-                var knob = Gsk.RoundedRect();
+                var knob = Sit.RoundedRect();
                 knob.init_from_rect(Graphene.Rect().init(cx - 6, mid - 14, 12, 28), 6);
                 snapshot.push_rounded_clip(knob);
                 snapshot.append_color(handle_color, knob.bounds);

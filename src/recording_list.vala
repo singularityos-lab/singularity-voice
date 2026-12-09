@@ -42,17 +42,17 @@ namespace Singularity.Apps.Voice {
             float mid = h / 2;
             float used = slots * (BAR + GAP) - GAP;
             float x0 = (w - used) / 2;
-            var builder = new Gsk.PathBuilder();
+            var builder = new Sit.PathBuilder();
             for (int i = 0; i < slots; i++) {
                 float level = 0;
                 if (spread >= 0.05f) level = 0.2f + 0.8f * (values[i] - low) / spread;
                 else if (high > 0) level = 0.8f * values[i] / high;
                 float bar = float.max(level * mid, 1f);
-                var rounded = Gsk.RoundedRect();
+                var rounded = Sit.RoundedRect();
                 rounded.init_from_rect(Graphene.Rect().init(x0 + i * (BAR + GAP), mid - bar, BAR, bar * 2), BAR / 2);
                 builder.add_rounded_rect(rounded);
             }
-            snapshot.append_fill(builder.to_path(), Gsk.FillRule.WINDING, color);
+            snapshot.append_fill(builder.to_path(), Sit.FillRule.WINDING, color);
         }
     }
 
@@ -60,7 +60,7 @@ namespace Singularity.Apps.Voice {
 
     public void attach_recording_menu(Widget widget, Recording recording, owned RecordingMenuFunc open) {
         var click = new GestureClick();
-        click.button = Gdk.BUTTON_SECONDARY;
+        click.button = Sit.BUTTON_SECONDARY;
         click.pressed.connect((n, x, y) => {
             click.set_state(EventSequenceState.CLAIMED);
             open(widget, x, y, recording);
@@ -75,8 +75,8 @@ namespace Singularity.Apps.Voice {
         widget.add_controller(hold);
         var keys = new EventControllerKey();
         keys.key_pressed.connect((keyval, code, state) => {
-            bool shift_f10 = keyval == Gdk.Key.F10 && (state & Gdk.ModifierType.SHIFT_MASK) != 0;
-            if (keyval != Gdk.Key.Menu && !shift_f10) return false;
+            bool shift_f10 = keyval == Sit.Key.F10 && (state & Sit.ModifierType.SHIFT_MASK) != 0;
+            if (keyval != Sit.Key.Menu && !shift_f10) return false;
             open(widget, widget.get_width() / 2, widget.get_height() / 2, recording);
             return true;
         });

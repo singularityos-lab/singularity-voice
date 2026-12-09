@@ -304,7 +304,7 @@ namespace Singularity.Apps.Voice {
         private void open_recording_menu(Widget anchor, double x, double y, Recording recording) {
             if (recorder.state != RecorderState.IDLE || job != null) return;
             var menu = new ContextMenu(anchor);
-            menu.set_pointing_to(Gdk.Rectangle() { x = (int) x, y = (int) y, width = 1, height = 1 });
+            menu.set_pointing_to(Sit.Rectangle() { x = (int) x, y = (int) y, width = 1, height = 1 });
             menu.add_item(_("Rename…"), "document-edit-symbolic", () => open_rename(recording));
             menu.add_item(_("Share…"), "singularity-share-symbolic", () => share(recording));
             if (Singularity.Notes.NotePicker.available()) {
@@ -352,7 +352,7 @@ namespace Singularity.Apps.Voice {
             Graphene.Rect bounds;
             if (!row.compute_bounds(welcome, out bounds)) return;
             welcome_devices.child.width_request = int.max((int) bounds.size.width - 24, 240);
-            welcome_devices.pointing_to = Gdk.Rectangle() {
+            welcome_devices.pointing_to = Sit.Rectangle() {
                 x = (int) bounds.origin.x,
                 y = (int) bounds.origin.y,
                 width = (int) bounds.size.width,
@@ -1075,7 +1075,7 @@ namespace Singularity.Apps.Voice {
             toast.dismiss();
             sync();
             if (result.ok) {
-                var done = new Toast(_("Exported %s").printf(Path.get_basename(path)));
+                var done = new Toast(_("Exported %s").printf(GLib.Path.get_basename(path)));
                 done.button_label = _("Show in Files");
                 done.button_clicked.connect(() => reveal_file(File.new_for_path(path)));
                 add_toast(done);
@@ -1099,10 +1099,10 @@ namespace Singularity.Apps.Voice {
 
         private void share(Recording? recording) {
             if (recording == null) return;
-            string dir = Path.build_filename(Environment.get_user_cache_dir(), "dev.sinty.voice", "share");
+            string dir = GLib.Path.build_filename(Environment.get_user_cache_dir(), "dev.sinty.voice", "share");
             DirUtils.create_with_parents(dir, 0700);
             var source = recording.file(library);
-            var target = File.new_for_path(Path.build_filename(dir, "%s.ogg".printf(recording.title.replace("/", "-"))));
+            var target = File.new_for_path(GLib.Path.build_filename(dir, "%s.ogg".printf(recording.title.replace("/", "-"))));
             try {
                 source.copy(target, FileCopyFlags.OVERWRITE);
                 Singularity.Share.files(this, { target });
@@ -1321,9 +1321,9 @@ namespace Singularity.Apps.Voice {
             transcribing = new Cancellable();
             sync();
             sync_transcript();
-            string dir = Path.build_filename(Environment.get_user_cache_dir(), "dev.sinty.voice");
+            string dir = GLib.Path.build_filename(Environment.get_user_cache_dir(), "dev.sinty.voice");
             DirUtils.create_with_parents(dir, 0700);
-            string wav = Path.build_filename(dir, "speech-%s.wav".printf(recording.id));
+            string wav = GLib.Path.build_filename(dir, "speech-%s.wav".printf(recording.id));
             var convert = new Transcoder();
             var result = yield convert.run(recording.file(library), wav, ExportFormat.speech(), {}, recording.duration);
             string? error = result.ok ? null : (result.error ?? _("Can't read the recording"));
