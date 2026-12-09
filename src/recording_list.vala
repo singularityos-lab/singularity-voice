@@ -1,4 +1,4 @@
-using Gtk;
+using Sit;
 
 namespace Singularity.Apps.Voice {
 
@@ -24,7 +24,7 @@ namespace Singularity.Apps.Voice {
             queue_draw();
         }
 
-        public override void snapshot(Gtk.Snapshot snapshot) {
+        public override void snapshot(Sit.Snapshot snapshot) {
             float w = get_width();
             float h = get_height();
             if (w <= 0 || h <= 0) return;
@@ -133,7 +133,7 @@ namespace Singularity.Apps.Voice {
             date_label.label = recording.date_text();
             length_label.label = Timecode.format(recording.duration);
             wave.set_peaks(recording.peaks);
-            update_property(Gtk.AccessibleProperty.LABEL,
+            update_property(Sit.AccessibleProperty.LABEL,
                 "%s, %s, %s".printf(recording.title, recording.date_text(), Timecode.format(recording.duration)), -1);
         }
     }

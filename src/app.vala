@@ -33,10 +33,10 @@ namespace Singularity.Apps.Voice {
             base.startup();
             unowned string[]? gst_args = null;
             Gst.init(ref gst_args);
-            var provider = new Gtk.CssProvider();
+            var provider = new Sit.CssProvider();
             provider.load_from_string(CSS);
-            Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), provider,
-                Gtk.STYLE_PROVIDER_PRIORITY_USER + 1);
+            Sit.StyleContext.add_provider_for_display(Gdk.Display.get_default(), provider,
+                Sit.STYLE_PROVIDER_PRIORITY_USER + 1);
             settings = new GLib.Settings("dev.sinty.voice");
             library = new Library();
             devices = new InputDevices();
@@ -237,11 +237,11 @@ namespace Singularity.Apps.Voice {
         public async void restore_model(Variant model) throws Error {
         }
 
-        public string window_kind(Gtk.Window w) {
+        public string window_kind(Sit.Window w) {
             return (w is VoiceWindow) ? "recorder" : "";
         }
 
-        public Variant save_window(Gtk.Window w) {
+        public Variant save_window(Sit.Window w) {
             return ((VoiceWindow) w).save_migration();
         }
 
@@ -249,7 +249,7 @@ namespace Singularity.Apps.Voice {
             return window != null ? window.migration_files() : new string[0];
         }
 
-        public async Gtk.Window? rebuild_window(string kind, Variant data) throws Error {
+        public async Sit.Window? rebuild_window(string kind, Variant data) throws Error {
             if (kind != "recorder") return null;
             if (window != null) window.destroy();
             var recording = new VariantDict(data).lookup_value("recording", new VariantType("(sssxxss)"));
