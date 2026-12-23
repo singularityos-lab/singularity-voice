@@ -1,0 +1,236 @@
+package main
+
+import sinty
+import sinty.media as media
+import sit
+import sit.gio as gio
+import std.text
+import voice
+
+struct playerState {
+    playbin Option<media.Element>
+    watch Option<media.BusWatch>
+    playing bool
+    speed f64
+    duration i64
+    uri String
+    stopAt i64
+    onPlaying Option<sinty.Action>
+    onEnded Option<sinty.Action>
+}
+
+@threadlocal
+var player playerState = playerState {
+    playbin = .None watch = .None playing = false speed = 1.0 duration = 0 uri = "" stopAt = -1
+    onPlaying = .None onEnded = .None
+}
+
+/// Prepares playback and follows it: the first handler runs when it starts or pauses, the second at the end.
+fn OpenPlayer($playing fn() void, $ended fn() void) void {
+    const playbin = media.NewNamedElement("playbin", "voice-player")
+    var watch Option<media.BusWatch> = .None
+    match playbin {
+        Some(element): {
+            match NewPlaybackSink() {
+                Some(sink): { discard element.SetElement("audio-sink", sink) }
+                None: {}
+            }
+            match media.NewElement("scaletempo") {
+                Some(tempo): { discard element.SetElement("audio-filter", tempo) }
+                None: {}
+            }
+            match element.Bus() {
+                Some(bus): {
+                    watch = .Some(media.WatchBus($bus, fn(message media.Message) void { readPlayerMessage(message) }))
+                }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    var held = playbin
+    var onPlaying Option<sinty.Action> = .Some(sinty.NewAction($playing))
+    var onEnded Option<sinty.Action> = .Some(sinty.NewAction($ended))
+    player.Edit(fn(&state playerState) void capture(&held, &watch, &onPlaying, &onEnded) {
+        state.playbin = replace held with .None
+        state.watch = replace watch with .None
+        state.onPlaying = replace onPlaying with .None
+        state.onEnded = replace onEnded with .None
+    })
+}
+
+fn playbinElement() Option<media.Element> {
+    player.With(fn(state playerState) Option<media.Element> { sharedElement(state.playbin) })
+}
+
+fn sharedElement(element Option<media.Element>) Option<media.Element> {
+    match element {
+        Some(found): .Some(found.Share())
+        None: .None
+    }
+}
+
+fn PlayerPlaying() bool { player.With(fn(state playerState) bool { state.playing }) }
+
+fn PlayerSpeed() f64 { player.With(fn(state playerState) f64 { state.speed }) }
+
+fn PlayerDuration() i64 { player.With(fn(state playerState) i64 { state.duration }) }
+
+/// Tells whether a file is open.
+fn PlayerOpen() bool { player.With(fn(state playerState) bool { state.uri != "" }) }
+
+fn setPlaying(playing bool) void {
+    const before = PlayerPlaying()
+    player.Edit(fn(&state playerState) void capture(playing) { state.playing = playing })
+    if before == playing return
+    const handler = player.With(fn(state playerState) Option<sinty.Action> { clonedAction(state.onPlaying) })
+    const changed = handler else { return }
+    changed.Call()
+}
+
+fn announceEnd() void {
+    const handler = player.With(fn(state playerState) Option<sinty.Action> { clonedAction(state.onEnded) })
+    const ended = handler else { return }
+    ended.Call()
+}
+
+fn setStop(position i64) void {
+    player.Edit(fn(&state playerState) void capture(position) { state.stopAt = position })
+}
+
+fn setPlaybinState(target media.ElementState) void {
+    const playbin = playbinElement() else { return }
+    discard playbin.SetState(target)
+}
+
+fn readPlayerMessage(message media.Message) void {
+    const name = message.Name()
+    if name == "eos" {
+        finishPlaying()
+        return
+    }
+    if name == "error" {
+        gio.Warning("singularity-voice", "Player: " + message.Problem().Text)
+        finishPlaying()
+        return
+    }
+    if name != "duration-changed" && name != "async-done" return
+    const playbin = playbinElement() else { return }
+    const length = playbin.Duration() else { return }
+    if length > 0 { player.Edit(fn(&state playerState) void capture(length) { state.duration = length }) }
+}
+
+fn finishPlaying() void {
+    setPlaybinState(.Paused)
+    setPlaying(false)
+    setStop(-1)
+    SeekPlayer(0)
+    announceEnd()
+}
+
+fn OpenAudio(path String, knownDuration i64) void {
+    const playbin = playbinElement() else { return }
+    discard playbin.SetState(.Null)
+    const uri = gio.LocalFileUri(path)
+    discard playbin.SetText("uri", uri)
+    player.Edit(fn(&state playerState) void capture(uri, knownDuration) {
+        state.uri = text.Copy(uri)
+        state.duration = knownDuration
+    })
+    setPlaying(false)
+    setStop(-1)
+    discard playbin.SetState(.Paused)
+}
+
+fn ClosePlayer() void {
+    setPlaybinState(.Null)
+    setPlaying(false)
+    player.Edit(fn(&state playerState) void { state.uri = "" })
+}
+
+/// Stops playback and gives its pipeline back.
+fn ReleasePlayer() void {
+    ClosePlayer()
+    player.Edit(fn(&state playerState) void {
+        state.watch = .None
+        state.playbin = .None
+        state.onPlaying = .None
+        state.onEnded = .None
+    })
+}
+
+/// Gives the position in nanoseconds and ends a selection that was played to its end.
+fn PlayerPosition() i64 {
+    if !PlayerOpen() return 0
+    const playbin = playbinElement() else { return 0 }
+    const position = playbin.Position() else { return 0 }
+    const stop = player.With(fn(state playerState) i64 { state.stopAt })
+    if stop > 0 && position >= stop {
+        discard playbin.SetState(.Paused)
+        setStop(-1)
+        setPlaying(false)
+        announceEnd()
+    }
+    position
+}
+
+fn PlayAudio() void {
+    if !PlayerOpen() return
+    setPlaybinState(.Playing)
+    setPlaying(true)
+    if PlayerSpeed() == 1.0 return
+    discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool {
+        applyRate(PlayerPosition())
+        false
+    })
+}
+
+fn PlayRange(from i64, to i64) void {
+    if !PlayerOpen() return
+    SeekPlayer(from)
+    setStop(to)
+    PlayAudio()
+}
+
+fn PausePlayer() void {
+    setPlaybinState(.Paused)
+    setPlaying(false)
+    setStop(-1)
+}
+
+fn TogglePlayer() void {
+    if PlayerPlaying() {
+        PausePlayer()
+        return
+    }
+    PlayAudio()
+}
+
+fn SeekPlayer(position i64) void {
+    if !PlayerOpen() return
+    const length = PlayerDuration()
+    var target = position
+    if length > 0 && target > length { target = length }
+    if target < 0 { target = 0 }
+    applyRate(target)
+}
+
+/// Seeks after the file has opened, waiting up to two seconds for it.
+fn SeekPlayerWhenReady(position i64) void {
+    if !PlayerOpen() return
+    match playbinElement() {
+        Some(playbin): { discard playbin.WaitState(voice.NsPerSecond() * 2) }
+        None: {}
+    }
+    SeekPlayer(position)
+}
+
+fn SetPlayerSpeed(speed f64) void {
+    player.Edit(fn(&state playerState) void capture(speed) { state.speed = speed })
+    applyRate(PlayerPosition())
+}
+
+fn applyRate(position i64) void {
+    const playbin = playbinElement() else { return }
+    discard playbin.Seek(PlayerSpeed(), media.SeekFlush() | media.SeekAccurate(), position, -1)
+}

@@ -1,0 +1,43 @@
+package main
+
+import sinty
+import sinty.services as services
+import sit
+import sit.gio as gio
+import std.text
+import texts
+import voice
+
+/// Offers a recording to the share sheet, under its title.
+fn ShareRecording(window sinty.AppWindow, recording voice.Recording) void {
+    const folder = gio.BuildFilename3(gio.XdgUserCacheDir(), "dev.sinty.voice", "share")
+    discard gio.MkdirWithParents(folder, 448)
+    const target = gio.BuildFilename(folder, texts.Replace(recording.Title, "/", "-") + ".ogg")
+    var files = texts.NewList()
+    match gio.FileCopy(recording.File(), target, gio.FileCopyFlagsOverwrite()) {
+        Ok: { files.Append(target) }
+        Err(_): { files.Append(recording.File()) }
+    }
+    discard services.ShareFiles(window.Window, files)
+}
+
+/// Shows a file in the file manager.
+fn RevealFile(window sinty.AppWindow, path String) void {
+    const launcher = sit.NewFileLauncher(.Some(text.Copy(path)))
+    launcher.OpenContainingFolderAsync(.Some(window.Window), .None, fn(result Result<bool, sit.LaunchError>) void capture(window) {
+        match result {
+            Ok: {}
+            Err(problem): {
+                match problem {
+                    Dismissed(_): {}
+                    _: { ShowProblem(window, tr("Can't Open the Folder"), sit.LaunchErrorMessage(problem)) }
+                }
+            }
+        }
+    })
+}
+
+/// Tells that something went wrong.
+fn ShowProblem(window sinty.AppWindow, title String, message String) void {
+    sinty.NewMessageDialog(window.Window, title, "dialog-error-symbolic", message, tr("OK")).Present()
+}

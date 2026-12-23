@@ -1,0 +1,432 @@
+package voice
+
+import reals
+import sinty
+import sinty.collections as col
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.text
+import texts
+
+/// The nanoseconds of a second.
+fn NsPerSecond() i64 { 1000000000 }
+
+/// The shortest selection the trimmer allows, in nanoseconds.
+fn TrimMinLength() i64 { 100000000 }
+
+fn smaller(left i64, right i64) i64 {
+    if right < left return right
+    left
+}
+
+fn larger(left i64, right i64) i64 {
+    if right > left return right
+    left
+}
+
+fn clamped(value i64, low i64, high i64) i64 {
+    if value > high return high
+    if value < low return low
+    value
+}
+
+/// A stretch of time or samples, from start up to end.
+struct Span implements col.Cloner<Span> {
+    Start i64
+    End i64
+
+    fn Length(self) i64 { self.End - self.Start }
+
+    fn Clone(self) Span { Span { Start = self.Start End = self.End } }
+}
+
+fn NewSpan(start i64, end i64) Span { Span { Start = start End = end } }
+
+enum TrimMode {
+    Keep
+    Remove
+}
+
+fn IsKeep(mode TrimMode) bool {
+    match mode {
+        Keep: true
+        Remove: false
+    }
+}
+
+/// The part of a recording that is selected in the trimmer.
+struct TrimRange {
+    Duration i64
+    Start i64
+    End i64
+
+    fn Length(self) i64 { self.End - self.Start }
+
+    fn IsWhole(self) bool { self.Start <= 0 && self.End >= self.Duration }
+
+    /// Moves the start and tells whether it changed.
+    fn MoveStart(&self, value i64) bool {
+        const target = clamped(value, 0, larger(self.End - TrimMinLength(), 0))
+        if target == self.Start return false
+        self.Start = target
+        true
+    }
+
+    /// Moves the end and tells whether it changed.
+    fn MoveEnd(&self, value i64) bool {
+        const target = clamped(value, smaller(self.Start + TrimMinLength(), self.Duration), self.Duration)
+        if target == self.End return false
+        self.End = target
+        true
+    }
+
+    fn SetFraction(&self, from f64, to f64) void {
+        const first = reals.Clamped(from, 0.0, 1.0)
+        const second = reals.Clamped(to, 0.0, 1.0)
+        const whole = reals.Of(self.Duration)
+        self.Reset()
+        discard self.MoveStart(reals.Whole(reals.Smaller(first, second) * whole))
+        discard self.MoveEnd(reals.Whole(reals.Larger(first, second) * whole))
+    }
+
+    fn Reset(&self) void {
+        self.Start = 0
+        self.End = self.Duration
+    }
+
+    fn Kept(self, mode TrimMode) col.Vec<Span> {
+        var spans = col.NewVec<Span>()
+        if IsKeep(mode) {
+            if self.End > self.Start { spans.Push(NewSpan(self.Start, self.End)) }
+            return spans
+        }
+        if self.Start > 0 { spans.Push(NewSpan(0, self.Start)) }
+        if self.End < self.Duration { spans.Push(NewSpan(self.End, self.Duration)) }
+        spans
+    }
+
+    fn KeptDuration(self, mode TrimMode) i64 {
+        const spans = self.Kept(mode)
+        var total i64 = 0
+        var at = 0
+        while at < spans.Len() {
+            total += col.At(spans, at).Length()
+            at += 1
+        }
+        total
+    }
+
+    fn ChangesAnything(self, mode TrimMode) bool {
+        if IsKeep(mode) return !self.IsWhole()
+        self.Length() > 0 && self.Kept(mode).Len() > 0 && !self.IsWhole()
+    }
+}
+
+fn NewTrimRange(duration i64) TrimRange {
+    const whole = larger(duration, 0)
+    TrimRange { Duration = whole Start = 0 End = whole }
+}
+
+fn SamplesFromNs(ns i64, rate i64) i64 {
+    if ns <= 0 || rate <= 0 return 0
+    ns / NsPerSecond() * rate + ns % NsPerSecond() * rate / NsPerSecond()
+}
+
+fn SamplesToNs(samples i64, rate i64) i64 {
+    if samples <= 0 || rate <= 0 return 0
+    samples / rate * NsPerSecond() + samples % rate * NsPerSecond() / rate
+}
+
+fn SampleSpans(spans col.Vec<Span>, rate i64) col.Vec<Span> {
+    var result = col.NewVec<Span>()
+    var at = 0
+    while at < spans.Len() {
+        const span = col.At(spans, at)
+        const from = SamplesFromNs(span.Start, rate)
+        const to = SamplesFromNs(span.End, rate)
+        if to > from { result.Push(NewSpan(from, to)) }
+        at += 1
+    }
+    result
+}
+
+/// Gives the parts of a chunk to keep, counted from the start of the chunk.
+fn KeepInChunk(keep col.Vec<Span>, chunkStart i64, count i64) col.Vec<Span> {
+    var result = col.NewVec<Span>()
+    const chunkEnd = chunkStart + count
+    var at = 0
+    while at < keep.Len() {
+        const span = col.At(keep, at)
+        const from = larger(span.Start, chunkStart)
+        const to = smaller(span.End, chunkEnd)
+        if to > from { result.Push(NewSpan(from - chunkStart, to - chunkStart)) }
+        at += 1
+    }
+    result
+}
+
+fn PastAll(keep col.Vec<Span>, position i64) bool {
+    var at = 0
+    while at < keep.Len() {
+        if col.At(keep, at).End > position return false
+        at += 1
+    }
+    true
+}
+
+/// Turns a stream of samples into one loudness value for every block of samples.
+struct PeakBuilder {
+    samplesPerPeak i32
+    current f64
+    filled i32
+    values col.Vec<f64>
+
+    /// Adds the absolute value of one 16 bit sample.
+    fn Feed(&self, sample i32) void {
+        const magnitude = if sample < 0 { -f64.From(sample) } else { f64.From(sample) }
+        const value = magnitude / 32768.0
+        if value > self.current { self.current = value }
+        self.filled += 1
+        if self.filled >= self.samplesPerPeak { self.close() }
+    }
+
+    fn close(&self) void {
+        self.values.Push(Loudness(self.current))
+        self.current = 0.0
+        self.filled = 0
+    }
+
+    fn Finish(&self) col.Vec<f64> {
+        if self.filled > 0 { self.close() }
+        cloneReals(self.values)
+    }
+}
+
+fn cloneReals(values col.Vec<f64>) col.Vec<f64> {
+    var copy = col.NewVec<f64>()
+    var at = 0
+    while at < values.Len() {
+        copy.Push(col.NumberAt(values, at))
+        at += 1
+    }
+    copy
+}
+
+/// Copies a list of loudness values.
+fn CopyPeaks(peaks col.Vec<f64>) col.Vec<f64> { cloneReals(peaks) }
+
+fn NewPeakBuilder(samplesPerPeak i32) PeakBuilder {
+    const block = if samplesPerPeak < 1 { 1 } else { samplesPerPeak }
+    PeakBuilder { samplesPerPeak = block current = 0.0 filled = 0 values = col.NewVec<f64>() }
+}
+
+fn Loudness(amplitude f64) f64 {
+    if amplitude <= 0.001 return 0.0
+    reals.Smaller(reals.Sqrt(amplitude), 1.0)
+}
+
+fn BucketPeaks(peaks col.Vec<f64>, buckets i32) col.Vec<f64> {
+    var result = col.NewVec<f64>()
+    var index = 0
+    const count = i64.From(peaks.Len())
+    while index < buckets {
+        var top = 0.0
+        if count > 0 {
+            const from = i64.From(index) * count / i64.From(buckets)
+            const to = larger(i64.From(index + 1) * count / i64.From(buckets), from + 1)
+            var at = from
+            while at < to && at < count {
+                top = reals.Larger(top, peakAt(peaks, at))
+                at += 1
+            }
+        }
+        result.Push(top)
+        index += 1
+    }
+    result
+}
+
+fn peakAt(peaks col.Vec<f64>, index i64) f64 {
+    const at = i32.From(index) else { return 0.0 }
+    col.NumberAt(peaks, at)
+}
+
+fn SlicePeaks(peaks col.Vec<f64>, perSecond i64, spans col.Vec<Span>) col.Vec<f64> {
+    var result = col.NewVec<f64>()
+    const count = i64.From(peaks.Len())
+    var at = 0
+    while at < spans.Len() {
+        const span = col.At(spans, at)
+        const to = SamplesFromNs(span.End, perSecond)
+        var index = SamplesFromNs(span.Start, perSecond)
+        while index < to && index < count {
+            result.Push(peakAt(peaks, index))
+            index += 1
+        }
+        at += 1
+    }
+    result
+}
+
+fn PeakFromDb(db f64) f64 {
+    if db != db || db <= -60.0 return 0.0
+    if db >= 0.0 return 1.0
+    reals.Sqrt(reals.Exp(db / 20.0 * 2.302585092994046))
+}
+
+fn unsigned(value i64) u64 {
+    const converted = u64.From(value) else { return 0 }
+    converted
+}
+
+fn EncodePeaks(peaks col.Vec<f64>) String {
+    const opened = bytes.NewBuilder(unsigned(i64.From(peaks.Len())) + 1) else { return "" }
+    var data = opened
+    var at = 0
+    while at < peaks.Len() {
+        const level = reals.Whole(reals.Clamped(col.NumberAt(peaks, at), 0.0, 1.0) * 255.0 + 0.5)
+        discard data.WriteByte(unsigned(level))
+        at += 1
+    }
+    const packed = data.Finish() else { return "" }
+    sinty.Base64EncodeBytes(packed)
+}
+
+fn DecodePeaks(encoded String) col.Vec<f64> {
+    const data = sinty.Base64DecodeBytes(encoded)
+    var peaks = col.NewVec<f64>()
+    var at u64 = 0
+    while true {
+        const value = data.At(at) else { break }
+        peaks.Push(reals.OfUnsigned(value) / 255.0)
+        at += 1
+    }
+    peaks
+}
+
+fn padded(value i64, width u64) String {
+    var shown = format.I64(value)
+    while text.ByteLen(shown) < width { shown = "0" + shown }
+    shown
+}
+
+fn twoDigits(value i64) String { padded(value, 2) }
+
+fn Timecode(ns i64, tenths bool) String {
+    const total = larger(ns, 0)
+    const seconds = total / NsPerSecond()
+    const hours = seconds / 3600
+    const minutes = seconds / 60 % 60
+    var shown = format.I64(minutes) + ":" + twoDigits(seconds % 60)
+    if hours > 0 { shown = format.I64(hours) + ":" + twoDigits(minutes) + ":" + twoDigits(seconds % 60) }
+    if tenths { shown = shown + "." + format.I64(total / (NsPerSecond() / 10) % 10) }
+    shown
+}
+
+/// Gives the first free numbered title that starts with a base name.
+fn NextTitle(existing texts.List, base String) String {
+    var highest i64 = 0
+    const prefix = base + " "
+    var at = 0
+    while at < existing.Len() {
+        const title = existing.At(at)
+        at += 1
+        if text.StartsWith(title, prefix) {
+            const digits = texts.Slice(title, text.ByteLen(prefix), text.ByteLen(title))
+            const number = texts.ParseUnsigned(digits, 10, 31) else { continue }
+            const found = i64.From(number) else { continue }
+            highest = larger(highest, found)
+        }
+    }
+    base + " " + format.I64(highest + 1)
+}
+
+fn findFrom(line String, part String, from u64) Option<u64> {
+    const found = text.Find(texts.Slice(line, from, text.ByteLen(line)), part) else { return .None }
+    .Some(found + from)
+}
+
+fn dropBetween(line String, open String, close String) String {
+    var result = ""
+    var at u64 = 0
+    const size = text.ByteLen(line)
+    while at < size {
+        const start = findFrom(line, open, at) else { break }
+        const end = findFrom(line, close, start + 1) else { break }
+        result = result + texts.Slice(line, at, start)
+        at = end + 1
+    }
+    result + texts.Slice(line, at, size)
+}
+
+fn cleanTranscriptLine(raw String) String {
+    var line = texts.Trim(raw)
+    if text.StartsWith(line, "[") && text.Contains(line, "-->") {
+        const close = match text.Find(line, "]") {
+            Some(found): found + 1
+            None: text.ByteLen(line)
+        }
+        line = texts.Slice(line, close, text.ByteLen(line))
+    }
+    line = texts.Trim(dropBetween(dropBetween(line, "[", "]"), "(", ")"))
+    while text.Contains(line, "  ") { line = texts.Replace(line, "  ", " ") }
+    line
+}
+
+/// Turns the output of a speech program into plain running text.
+fn CleanTranscript(output String) String {
+    const lines = texts.Split(output, 10)
+    var kept = texts.NewList()
+    var at = 0
+    while at < lines.Len() {
+        const line = cleanTranscriptLine(lines.At(at))
+        if line != "" && line != "-" { kept.Append($line) }
+        at += 1
+    }
+    texts.Trim(texts.Join(kept, " "))
+}
+
+fn dayStart(date gio.DateTime) gio.DateTime {
+    const day = gio.NewDateTimeLocal(date.GetYear(), date.GetMonth(), date.GetDayOfMonth(), 0, 0, 0.0) else {
+        return date.Clone()
+    }
+    day
+}
+
+/// Names the group a day belongs to: today, yesterday, week or a year and month.
+fn DateGroupKey(date gio.DateTime, now gio.DateTime) String {
+    const days = dayStart(now).Difference(dayStart(date)) / 86400000000
+    if days <= 0 return "today"
+    if days == 1 return "yesterday"
+    if days < 7 return "week"
+    padded(i64.From(date.GetYear()), 4) + "-" + twoDigits(i64.From(date.GetMonth()))
+}
+
+fn SearchMatches(query String, title String, transcript String) bool {
+    const needle = gio.Utf8Casefold(texts.Trim(query))
+    if needle == "" return true
+    const haystack = gio.Utf8Casefold(title + "\n" + transcript)
+    const words = texts.Split(needle, 32)
+    var at = 0
+    while at < words.Len() {
+        const word = words.At(at)
+        if word != "" && !text.Contains(haystack, word) return false
+        at += 1
+    }
+    true
+}
+
+/// Lists the playback speeds on offer.
+fn Speeds() col.Vec<f64> {
+    var speeds = col.NewVec<f64>()
+    speeds.Push(0.5)
+    speeds.Push(0.75)
+    speeds.Push(1.0)
+    speeds.Push(1.25)
+    speeds.Push(1.5)
+    speeds.Push(2.0)
+    speeds
+}
+
+fn SpeedLabel(speed f64) String { reals.General(speed, 6) + "×" }

@@ -1,55 +1,79 @@
-project('singularity-voice', ['vala', 'c'],
+project('singularity-voice', 'c',
   version: '0.1.0',
   meson_version: '>= 0.59.0'
 )
 
 i18n = import('i18n')
 add_project_arguments('-DGETTEXT_PACKAGE="singularity-voice"', language: 'c')
-add_project_arguments('-DVOICE_SYSCONFDIR="@0@"'.format(get_option('prefix') / get_option('sysconfdir')), language: 'c')
 subdir('po')
 
-gtk_dep = dependency('sit-1')
-gee_dep = dependency('gee-0.8')
-json_dep = dependency('json-glib-1.0')
-gst_dep = dependency('gstreamer-1.0')
-gst_app_dep = dependency('gstreamer-app-1.0')
-m_dep = meson.get_compiler('c').find_library('m', required: false)
+foundation_binary = get_option('foundation_binary')
 
-libsingularity_dep = dependency('singularity-1.0',
-  fallback: ['libsingularity', 'libsingularity_dep']
-)
+if get_option('legacy_vala')
+  add_languages('vala', native: false)
 
-if not meson.is_subproject() and libsingularity_dep.type_name() == 'internal'
-  libsingularity_vapi_dir = join_paths(meson.project_build_root(), 'subprojects', 'libsingularity')
-  add_project_arguments(['--vapidir=' + libsingularity_vapi_dir], language: 'vala')
+  add_project_arguments('-DVOICE_SYSCONFDIR="@0@"'.format(get_option('prefix') / get_option('sysconfdir')), language: 'c')
+
+  gtk_dep = dependency('sit-1')
+  gee_dep = dependency('gee-0.8')
+  json_dep = dependency('json-glib-1.0')
+  gst_dep = dependency('gstreamer-1.0')
+  gst_app_dep = dependency('gstreamer-app-1.0')
+  m_dep = meson.get_compiler('c').find_library('m', required: false)
+
+  libsingularity_dep = dependency('singularity-1.0',
+    fallback: ['libsingularity', 'libsingularity_dep']
+  )
+
+  if not meson.is_subproject() and libsingularity_dep.type_name() == 'internal'
+    libsingularity_vapi_dir = join_paths(meson.project_build_root(), 'subprojects', 'libsingularity')
+    add_project_arguments(['--vapidir=' + libsingularity_vapi_dir], language: 'vala')
+  endif
+
+  executable('singularity-voice',
+    files(
+      'legacy/src/model.vala',
+      'legacy/src/formats.vala',
+      'legacy/src/audio.vala',
+      'legacy/src/library.vala',
+      'legacy/src/transcriber.vala',
+      'legacy/src/waveform_view.vala',
+      'legacy/src/device_picker.vala',
+      'legacy/src/recording_list.vala',
+      'legacy/src/window.vala',
+      'legacy/src/app.vala',
+      'legacy/src/agent_intents.vala',
+      'legacy/src/gate.c',
+    ),
+    vala_args: ['--vapidir=' + meson.current_source_dir() / 'legacy' / 'vapi', '--pkg=voicegate'],
+    include_directories: include_directories('legacy/src'),
+    dependencies: [gtk_dep, gee_dep, json_dep, gst_dep, gst_app_dep, libsingularity_dep, m_dep],
+    install: true
+  )
+
+  model_test = executable('voice-model-test',
+    files('legacy/src/model.vala', 'legacy/tests/model_test.vala'),
+    dependencies: [dependency('gio-2.0'), m_dep],
+  )
+  test('voice-model', model_test)
+elif foundation_binary == ''
+  foundationc = find_program('foundationc')
+  custom_target('singularity-voice',
+    output: 'singularity-voice',
+    command: [foundationc, 'build', meson.current_source_dir() / 'singularity-voice',
+              '--backend', 'llvm', '-o', '@OUTPUT@'],
+    build_always_stale: true,
+    build_by_default: true,
+    install: true,
+    install_dir: get_option('bindir')
+  )
+else
+  install_data(foundation_binary,
+    rename: 'singularity-voice',
+    install_mode: 'rwxr-xr-x',
+    install_dir: get_option('bindir')
+  )
 endif
-
-executable('singularity-voice',
-  files(
-    'src/model.vala',
-    'src/formats.vala',
-    'src/audio.vala',
-    'src/library.vala',
-    'src/transcriber.vala',
-    'src/waveform_view.vala',
-    'src/device_picker.vala',
-    'src/recording_list.vala',
-    'src/window.vala',
-    'src/app.vala',
-    'src/agent_intents.vala',
-    'src/gate.c',
-  ),
-  vala_args: ['--vapidir=' + meson.current_source_dir() / 'vapi', '--pkg=voicegate'],
-  include_directories: include_directories('src'),
-  dependencies: [gtk_dep, gee_dep, json_dep, gst_dep, gst_app_dep, libsingularity_dep, m_dep],
-  install: true
-)
-
-model_test = executable('voice-model-test',
-  files('src/model.vala', 'tests/model_test.vala'),
-  dependencies: [dependency('gio-2.0'), m_dep],
-)
-test('voice-model', model_test)
 
 service_conf = configuration_data()
 service_conf.set('bindir', get_option('prefix') / get_option('bindir'))

@@ -1,0 +1,269 @@
+package main
+
+import sinty
+import sinty.i18n as i18n
+import sit
+import sit.gio as gio
+import std.text
+import texts
+import voice
+
+/// The message that starts a recording.
+fn RecordCode() u64 { 1 }
+
+struct voiceApp implements sinty.AppState<voiceApp> {
+    host sinty.AppHost
+    recordPending bool
+
+    fn Startup(&self, host sinty.AppHost) void {
+        discard self.host
+        LoadStyle()
+        voice.OpenLibrary(voice.DefaultLibraryRoot())
+        StartDevices()
+        FollowLibrary()
+        OnDevicesChanged(fn() void { syncDeviceRow() })
+        discard settings().OnChanged("input-device", fn(key String) void {
+            discard key
+            syncDeviceRow()
+        })
+        host.Application.SetMenubar(voiceMenu())
+        InstallIntents(host)
+        addActions(host)
+        addAccels(host.Application)
+    }
+
+    fn CommandLine(&self, arguments texts.List, directory String) Option<sinty.StartupRequest> {
+        if !arguments.Contains("--record") return sinty.CommandLineRequest(arguments, directory)
+        if sinty.IsPresent(VoiceWindow()) {
+            self.show()
+            StartRecording()
+            return .None
+        }
+        self.recordPending = true
+        sinty.CommandLineRequest(arguments, directory)
+    }
+
+    fn show(&self) void {
+        OpenVoiceWindow(self.host).Present()
+        if !self.recordPending return
+        self.recordPending = false
+        StartRecording()
+    }
+
+    fn BuildPlan(&self, $request sinty.StartupRequest) sinty.StartupPlan<voiceApp> {
+        discard self.host
+        if sinty.IsServiceRequest(request) return sinty.ServicePlan<voiceApp>("voice-1")
+        var plan = sinty.NewStartupPlan<voiceApp>(.Structured)
+        plan.Version = "voice-1"
+        var shell = sinty.MainTask<voiceApp>("window", .Shell,
+            fn(&app voiceApp, context sinty.StartupContext) Result<void, sinty.StartupError> {
+                app.show()
+                match VoiceWindow() {
+                    Some(window): { context.SetWindow(.Some(window.Window)) }
+                    None: {}
+                }
+                .Ok
+            })
+        shell.Reaches(.ShellReady)
+        if !sinty.IsOpenRequest(request) {
+            shell.Reaches(.ContentReady)
+            shell.Reaches(.Interactive)
+            plan.Add($shell)
+            return plan
+        }
+        plan.Add($shell)
+        const files = request.Files()
+        var opening = sinty.MainTask<voiceApp>("open-file", .Content,
+            fn(&app voiceApp, context sinty.StartupContext) Result<void, sinty.StartupError> capture($files) {
+                discard app.host
+                discard context.Cancelled()
+                openFiles(files)
+                .Ok
+            })
+        opening.DependsOn("window")
+        opening.Reaches(.ContentReady)
+        opening.Reaches(.Interactive)
+        plan.Add($opening)
+        plan
+    }
+
+    fn HandleRequest(&self, $request sinty.StartupRequest) void {
+        self.show()
+        if sinty.IsOpenRequest(request) { openFiles(request.Files()) }
+    }
+
+    fn Message(&self, code u64, $item Option<sinty.EventItem>) void {
+        discard self.host
+        discard item
+        if code == RecordCode() { StartRecording() }
+    }
+
+    fn Shutdown(&self) void {
+        discard self.host
+        StopDevices()
+    }
+
+    fn PrepareMove(&self) Result<void, sinty.MigrationError> {
+        discard self.host
+        if !sinty.IsPresent(VoiceWindow()) return .Ok
+        PrepareWindowMove()
+    }
+
+    fn SaveModel(&self) sinty.Variant {
+        discard self.host
+        var model = sinty.NewVariantBuilder("a{sv}")
+        model.End()
+    }
+
+    fn RestoreModel(&self, model sinty.Variant) Result<void, sinty.MigrationError> {
+        discard self.host
+        discard model.Len()
+        .Ok
+    }
+
+    fn WindowKind(&self, window sit.Window) String {
+        discard self.host
+        if isVoiceWindow(window) { "recorder" } else { "" }
+    }
+
+    fn SaveWindow(&self, window sit.Window) sinty.Variant {
+        discard self.host
+        discard window
+        SaveWindowState()
+    }
+
+    fn MigrationFiles(&self) texts.List {
+        discard self.host
+        WindowFiles()
+    }
+
+    fn RebuildWindow(&self, kind String, data sinty.Variant) Option<sit.Window> {
+        if kind != "recorder" return .None
+        match VoiceWindow() {
+            Some(open): { open.Destroy() }
+            None: {}
+        }
+        match data.Lookup("recording") {
+            Some(recording): { if recording.Is("(sssxxss)") { discard voice.ReceiveRecording(recording) } }
+            None: {}
+        }
+        const window = OpenVoiceWindow(self.host)
+        RestoreWindowState(data)
+        .Some(window.Window)
+    }
+}
+
+fn isVoiceWindow(window sit.Window) bool {
+    const open = VoiceWindow() else { return false }
+    sinty.WidgetKey(open.Window) == sinty.WidgetKey(window)
+}
+
+fn openFiles(files texts.List) void {
+    var at = 0
+    while at < files.Len() {
+        const uri = files.At(at)
+        at += 1
+        if !text.StartsWith(uri, "sinty-recorder://") { continue }
+        const parsed = gio.ParseUri(uri) else {
+            gio.Warning("singularity-voice", "Recorder: bad moment link " + uri)
+            continue
+        }
+        const query = match parsed.Query {
+            Some(found): found
+            None: ""
+        }
+        const seconds = sinty.ParseInt(queryValue(query, "t"))
+        OpenMoment(queryValue(query, "id"), i64.From(seconds))
+    }
+}
+
+fn queryValue(query String, key String) String {
+    const pairs = texts.Split(query, 38)
+    var found = ""
+    var at = 0
+    while at < pairs.Len() {
+        const halves = texts.Cut(pairs.At(at), "=")
+        if halves.Found && halves.Before == key { found = text.Copy(halves.After) }
+        at += 1
+    }
+    found
+}
+
+fn addActions(host sinty.AppHost) void {
+    discard host.AddCommand("record", fn() void capture(host) {
+        OpenVoiceWindow(host).Present()
+        StartRecording()
+    })
+    discard host.AddValueCommand("open", "s", fn(value sinty.Variant) void capture(host) {
+        OpenVoiceWindow(host).Present()
+        ShowRecording(value.Text())
+    })
+    discard host.AddValueCommand("export-to", "(sss)", fn(value sinty.Variant) void capture(host) {
+        OpenVoiceWindow(host).Present()
+        ExportRecording(value.At(0).Text(), value.At(1).Text(), value.At(2).Text(), fn() void {})
+    })
+    discard host.AddValueCommand("trim-to", "(sxxsb)", fn(value sinty.Variant) void capture(host) {
+        OpenVoiceWindow(host).Present()
+        const mode voice.TrimMode = if value.At(3).Text() == "remove" { .Remove } else { .Keep }
+        TrimRecording(value.At(0).Text(), value.At(1).Int64(), value.At(2).Int64(), mode, value.At(4).Bool(), fn() void {})
+    })
+    discard host.AddCommand("settings", fn() void { discard sinty.OpenAppSettings("dev.sinty.voice") })
+}
+
+fn addAccels(application sinty.Application) void {
+    application.SetAccels("app.record", ["<Control>r"])
+    application.SetAccels("app.settings", ["<Control>comma"])
+    application.SetAccels("app.quit", ["<Control>q"])
+    application.SetAccels("win.close", ["<Control>w"])
+    application.SetAccels("win.search", ["<Control>f"])
+    application.SetAccels("win.export", ["<Control><Shift>s"])
+    application.SetAccels("win.rename", ["F2"])
+    application.SetAccels("win.trim", ["<Control>t"])
+    application.SetAccels("win.delete", ["Delete"])
+    application.SetAccels("win.play", ["<Control>space"])
+    application.SetAccels("win.pause", ["<Control>p"])
+    application.SetAccels("win.finish", ["<Control>Return"])
+}
+
+fn line(label String, command String) sinty.MenuLine { sinty.NewMenuLine(label, command) }
+
+fn voiceMenu() sit.Menu {
+    const menu = sit.NewMenu()
+    const file = sit.NewMenu()
+    file.AppendSection(.None, sinty.MenuOf([line(tr("New Recording"), "app.record")]))
+    const sharing = sinty.MenuOf([
+        line(tr("Export…"), "win.export"), line(tr("Share…"), "win.share"), line(tr("Show in Files"), "win.show-in-files")
+    ])
+    if sinty.NotesAvailable() { sharing.Append(.Some(tr("Add Moment to a Note…")), .Some("win.add-moment")) }
+    file.AppendSection(.None, sharing)
+    file.AppendSection(.None, sinty.MenuOf([line(tr("Close Window"), "win.close"), line(tr("Quit"), "app.quit")]))
+    menu.AppendSubmenu(.Some(tr("File")), file)
+    const editing = sit.NewMenu()
+    editing.AppendSection(.None, sinty.MenuOf([
+        line(tr("Rename…"), "win.rename"), line(tr("Trim…"), "win.trim"), line(tr("Transcribe"), "win.transcribe")
+    ]))
+    editing.AppendSection(.None, sinty.MenuOf([line(tr("Delete"), "win.delete")]))
+    editing.AppendSection(.None, sinty.MenuOf([line(tr("Search Recordings"), "win.search")]))
+    editing.AppendSection(.None, sinty.MenuOf([line(tr("Settings"), "app.settings")]))
+    menu.AppendSubmenu(.Some(tr("Edit")), editing)
+    const playback = sinty.MenuOf([line(tr("Play or Pause"), "win.play")])
+    playback.AppendSubmenu(.Some(tr("Speed")), SpeedMenu())
+    menu.AppendSubmenu(.Some(tr("Playback")), playback)
+    menu.AppendSubmenu(.Some(tr("Recording")), sinty.MenuOf([
+        line(tr("Pause or Resume"), "win.pause"), line(tr("Finish Recording"), "win.finish"),
+        line(tr("Discard Recording"), "win.discard")
+    ]))
+    menu
+}
+
+fn main(args [String]) i32 {
+    i18n.SetLocale("singularity-voice", i18n.ProgramLocaleDirectory())
+    var options = sinty.NewAppOptions("singularity-voice")
+    options.Add("record", "", tr("Start a new recording"), "")
+    match options.Settle(args) {
+        Some(status): { return status }
+        None: {}
+    }
+    sinty.RunApp<voiceApp>("dev.sinty.voice", "singularity-voice", tr("Recorder"), true, args,
+        fn(host sinty.AppHost) voiceApp { voiceApp { host = host recordPending = false } })
+}

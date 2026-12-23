@@ -1,0 +1,552 @@
+package main
+
+import reals
+import sinty
+import sinty.collections as col
+import sinty.media as media
+import sit
+import sit.gio as gio
+import std.concurrent
+import std.format
+import std.text
+import voice
+
+fn audioRate() i64 { 48000 }
+
+fn peaksPerSecond() i64 { 20 }
+
+enum RecorderPhase {
+    Idle
+    Recording
+    Paused
+    Finishing
+}
+
+/// How a recording ended; Problem is empty when it was discarded.
+struct RecordingEnd implements col.Cloner<RecordingEnd> {
+    Ok bool
+    Problem String
+
+    fn Clone(self) RecordingEnd { RecordingEnd { Ok = self.Ok Problem = text.Copy(self.Problem) } }
+}
+
+struct recorderState {
+    phase RecorderPhase
+    elapsed i64
+    path String
+    graph Option<media.Element>
+    gate Option<media.AudioGate>
+    watch Option<media.BusWatch>
+    pausedAt i64
+    peaks col.Vec<f64>
+    onPeak Option<sinty.Callback<f64>>
+    onState Option<sinty.Action>
+    onFinished Option<sinty.Callback<RecordingEnd>>
+    lastEnd Option<RecordingEnd>
+}
+
+@threadlocal
+var recorder recorderState = recorderState {
+    phase = .Idle elapsed = 0 path = "" graph = .None gate = .None watch = .None pausedAt = 0
+    peaks = col.NewVec<f64>() onPeak = .None onState = .None onFinished = .None lastEnd = .None
+}
+
+fn samePhase(left RecorderPhase, right RecorderPhase) bool { left == right }
+
+fn Phase() RecorderPhase { recorder.With(fn(state recorderState) RecorderPhase { state.phase }) }
+
+fn RecorderIdle() bool { samePhase(Phase(), .Idle) }
+
+/// The length recorded so far, in nanoseconds.
+fn RecordedTime() i64 { recorder.With(fn(state recorderState) i64 { state.elapsed }) }
+
+fn RecordedPeaks() col.Vec<f64> {
+    recorder.With(fn(state recorderState) col.Vec<f64> { voice.CopyPeaks(state.peaks) })
+}
+
+/// Follows the recorder: the loudness while it records, its phase, and how it ended.
+fn WatchRecorder(
+    $peak fn(f64) void,
+    $changed fn() void,
+    $finished fn(RecordingEnd) void
+) void {
+    var onPeak Option<sinty.Callback<f64>> = .Some(sinty.NewCallback<f64>($peak))
+    var onState Option<sinty.Action> = .Some(sinty.NewAction($changed))
+    var onFinished Option<sinty.Callback<RecordingEnd>> = .Some(sinty.NewCallback<RecordingEnd>($finished))
+    recorder.Edit(fn(&state recorderState) void capture(&onPeak, &onState, &onFinished) {
+        state.onPeak = replace onPeak with .None
+        state.onState = replace onState with .None
+        state.onFinished = replace onFinished with .None
+    })
+}
+
+fn setPhase(phase RecorderPhase) void {
+    const before = Phase()
+    recorder.Edit(fn(&state recorderState) void capture(phase) { state.phase = phase })
+    if samePhase(before, phase) return
+    const handler = recorder.With(fn(state recorderState) Option<sinty.Action> { clonedAction(state.onState) })
+    const changed = handler else { return }
+    changed.Call()
+}
+
+fn clonedAction(kept Option<sinty.Action>) Option<sinty.Action> {
+    match kept {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+fn clonedCallback<T>(callback Option<sinty.Callback<T>>) Option<sinty.Callback<T>> {
+    match callback {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+/// How the last recording ended, since ForgetRecordingEnd.
+fn LastRecordingEnd() Option<RecordingEnd> {
+    recorder.With(fn(state recorderState) Option<RecordingEnd> {
+        match state.lastEnd {
+            Some(end): .Some(end.Clone())
+            None: .None
+        }
+    })
+}
+
+fn ForgetRecordingEnd() void { recorder.Edit(fn(&state recorderState) void { state.lastEnd = .None }) }
+
+fn finishRecording(ok bool, problem String) void {
+    recorder.Edit(fn(&state recorderState) void capture(ok, problem) {
+        state.lastEnd = .Some(RecordingEnd { Ok = ok Problem = text.Copy(problem) })
+    })
+    const handler = recorder.With(fn(state recorderState) Option<sinty.Callback<RecordingEnd>> {
+        clonedCallback<RecordingEnd>(state.onFinished)
+    })
+    const finished = handler else { return }
+    finished.Call(RecordingEnd { Ok = ok Problem = problem })
+}
+
+fn openSource(input InputDevice) Result<media.Element, String> {
+    const origin = TestSource()
+    if input.Id == "test" && origin != "" {
+        if origin == "tone" return media.ParseBin("audiotestsrc is-live=true wave=sine freq=330 volume=0.5")
+        const bin = media.ParseBin(
+            "filesrc name=file ! decodebin ! audioconvert ! audioresample ! identity sync=true") else problem {
+            return .Err(problem)
+        }
+        const file = bin.Find("file") else { return .Err(tr("Audio input unusable")) }
+        discard file.SetText("location", origin)
+        return .Ok($bin)
+    }
+    match input.Device {
+        Some(device): {
+            const element = device.CreateElement("")
+            match element {
+                Some(found): { return .Ok($found) }
+                None: {}
+            }
+        }
+        None: {}
+    }
+    const source = media.NewElement("autoaudiosrc") else { return .Err(tr("No audio input")) }
+    .Ok($source)
+}
+
+/// Starts recording from an input into a file.
+fn StartRecorder(input InputDevice, target String) Result<bool, String> {
+    if !RecorderIdle() return .Ok(false)
+    const source = openSource(input) else problem { return .Err(problem) }
+    const tail = media.ParseBin("audioconvert ! audioresample ! audio/x-raw,rate=" + format.I64(audioRate()) +
+        ",channels=1 ! level name=meter interval=" + format.I64(voice.NsPerSecond() / peaksPerSecond()) +
+        " post-messages=true ! " + RecordingFormat().Chain + " ! filesink name=out") else problem {
+        return .Err(problem)
+    }
+    const out = tail.Find("out") else { return .Err(tr("Audio input unusable")) }
+    discard out.SetText("location", target)
+    const graph = media.NewPipeline("voice-recorder") else { return .Err(tr("Audio input unusable")) }
+    discard graph.Add(source)
+    discard graph.Add(tail)
+    if !source.Link(tail) return .Err(tr("Audio input unusable"))
+    const watch Option<media.BusWatch> = match graph.Bus() {
+        Some(bus): .Some(media.WatchBus($bus, fn(message media.Message) void { readRecorderMessage(message) }))
+        None: .None
+    }
+    var held Option<media.Element> = .Some(graph.Share())
+    var heldWatch = watch
+    recorder.Edit(fn(&state recorderState) void capture(target, &held, &heldWatch) {
+        state.path = text.Copy(target)
+        state.peaks = col.NewVec<f64>()
+        state.elapsed = 0
+        state.graph = replace held with .None
+        state.watch = replace heldWatch with .None
+    })
+    if !graph.SetState(.Playing) {
+        closeRecorder()
+        discard gio.Unlink(target)
+        return .Err(tr("Can't open the audio input"))
+    }
+    var gate = media.NewAudioGate(tail)
+    recorder.Edit(fn(&state recorderState) void capture(&gate) { state.gate = replace gate with .None })
+    setPhase(.Recording)
+    .Ok(true)
+}
+
+fn recorderRunningTime() i64 {
+    recorder.With(fn(state recorderState) i64 { runningTimeOf(state.graph) })
+}
+
+fn runningTimeOf(graph Option<media.Element>) i64 {
+    match graph {
+        Some(found): media.RunningTime(found)
+        None: 0
+    }
+}
+
+fn withGate(gate Option<media.AudioGate>, use fn(media.AudioGate) void) void {
+    match gate {
+        Some(found): { use(found) }
+        None: {}
+    }
+}
+
+fn PauseRecorder() void {
+    if !samePhase(Phase(), .Recording) return
+    const now = recorderRunningTime()
+    recorder.Edit(fn(&state recorderState) void capture(now) {
+        state.pausedAt = now
+        withGate(state.gate, fn(gate media.AudioGate) void { gate.SetPaused(true) })
+    })
+    setPhase(.Paused)
+}
+
+fn ResumeRecorder() void {
+    if !samePhase(Phase(), .Paused) return
+    const now = recorderRunningTime()
+    recorder.With(fn(state recorderState) void capture(now) {
+        const gap = if now > state.pausedAt { now - state.pausedAt } else { 0 }
+        withGate(state.gate, fn(gate media.AudioGate) void capture(gap) {
+            gate.Close(gap)
+            gate.SetPaused(false)
+        })
+    })
+    setPhase(.Recording)
+}
+
+/// Ends the recording and keeps it; the end is announced once the file is complete.
+fn StopRecorder() void {
+    const phase = Phase()
+    if samePhase(phase, .Idle) || samePhase(phase, .Finishing) return
+    recorder.With(fn(state recorderState) void {
+        withGate(state.gate, fn(gate media.AudioGate) void { gate.SetPaused(false) })
+    })
+    setPhase(.Finishing)
+    recorder.With(fn(state recorderState) void {
+        withGate(state.gate, fn(gate media.AudioGate) void { discard gate.SendEnd() })
+    })
+}
+
+/// Ends the recording and deletes its file.
+fn CancelRecorder() void {
+    if RecorderIdle() return
+    const doomed = recorder.With(fn(state recorderState) String { text.Copy(state.path) })
+    closeRecorder()
+    discard gio.Unlink(doomed)
+    setPhase(.Idle)
+    finishRecording(false, "")
+}
+
+fn closeRecorder() void {
+    var watch Option<media.BusWatch> = .None
+    var graph Option<media.Element> = .None
+    var gate Option<media.AudioGate> = .None
+    recorder.Edit(fn(&state recorderState) void capture(&watch, &graph, &gate) {
+        watch = replace state.watch with .None
+        graph = replace state.graph with .None
+        gate = replace state.gate with .None
+    })
+    watch = .None
+    match graph {
+        Some(found): { discard found.SetState(.Null) }
+        None: {}
+    }
+}
+
+fn readRecorderMessage(message media.Message) void {
+    if RecorderIdle() return
+    const name = message.Name()
+    if name == "element" {
+        readLevel(message)
+        return
+    }
+    if name == "eos" {
+        closeRecorder()
+        setPhase(.Idle)
+        finishRecording(true, "")
+        return
+    }
+    if name != "error" return
+    const problem = message.Problem()
+    gio.Warning("singularity-voice", "Recorder: " + problem.Text + " (" + problem.Debug + ")")
+    const doomed = recorder.With(fn(state recorderState) String { text.Copy(state.path) })
+    closeRecorder()
+    if RecordedTime() < voice.NsPerSecond() / 2 { discard gio.Unlink(doomed) }
+    setPhase(.Idle)
+    finishRecording(false, problem.Text)
+}
+
+fn readLevel(message media.Message) void {
+    if !samePhase(Phase(), .Recording) return
+    const level = media.LevelOf(message) else { return }
+    const top = voice.PeakFromDb(level.PeakDb)
+    const end = level.End
+    recorder.Edit(fn(&state recorderState) void capture(top, end) {
+        state.elapsed = end
+        state.peaks.Push(top)
+    })
+    const handler = recorder.With(fn(state recorderState) Option<sinty.Callback<f64>> {
+        clonedCallback<f64>(state.onPeak)
+    })
+    const peak = handler else { return }
+    peak.Call(top)
+}
+
+/// What came of reading a recording; Problem is empty when the work was cancelled.
+struct TranscodeResult {
+    Ok bool
+    Problem String
+    Duration i64
+    Peaks col.Vec<f64>
+}
+
+/// One pass over an audio file: which parts to keep, and the file to write them to, if any.
+struct TranscodeJob {
+    Source String
+    Target String
+    Chain String
+    Keep col.Vec<voice.Span>
+    Length i64
+}
+
+fn failedTranscode(problem String) TranscodeResult {
+    TranscodeResult { Ok = false Problem = problem Duration = 0 Peaks = col.NewVec<f64>() }
+}
+
+struct progressState {
+    serial u64
+    handlers col.Map<sinty.Callback<f64>>
+}
+
+@threadlocal
+var progresses progressState = progressState { serial = 0 handlers = col.NewMap<sinty.Callback<f64>>() }
+
+/// Runs a job on a worker. Progress and the result arrive on the interface thread.
+fn RunTranscode(
+    $job TranscodeJob,
+    $progress fn(f64) void,
+    $done fn(TranscodeResult) void
+) concurrent.CancellationSource {
+    const source = concurrent.NewCancellationSource()
+    var pending Option<sinty.Callback<f64>> = .Some(sinty.NewCallback<f64>($progress))
+    const key = progresses.Edit(fn(&state progressState) String capture(&pending) {
+        state.serial += 1
+        const id = format.U64(state.serial)
+        match replace pending with .None {
+            Some(handler): { state.handlers.Set(id, $handler) }
+            None: {}
+        }
+        id
+    })
+    const token = source.Token()
+    const dispatcher = sit.GetUiDispatcher()
+    const reportKey = text.Copy(key)
+    const started = sinty.RunWithResult<TranscodeResult>(fn() TranscodeResult capture($job, $token, $dispatcher, $reportKey) {
+        transcode(job, token, fn(fraction f64) void capture(dispatcher, reportKey) {
+            const target = text.Copy(reportKey)
+            dispatcher.Post(fn() void capture($target, fraction) { reportProgress(target, fraction) })
+        })
+    }, fn(result TranscodeResult) void capture($key, $done) {
+        progresses.Edit(fn(&state progressState) void capture(key) { discard state.handlers.Remove(key) })
+        done(result)
+    })
+    if !started { gio.Warning("singularity-voice", "Recorder: cannot start a worker") }
+    source
+}
+
+fn reportProgress(key String, fraction f64) void {
+    var found Option<sinty.Callback<f64>> = .None
+    progresses.With(fn(state progressState) void capture(key, &found) {
+        discard state.handlers.Visit(key, fn(handler sinty.Callback<f64>) void capture(&found) {
+            found = .Some(handler.Clone())
+        })
+    })
+    const handler = found else { return }
+    handler.Call(fraction)
+}
+
+struct encoder {
+    graph media.Element
+    source media.Element
+}
+
+fn openEncoder(job TranscodeJob) Result<Option<encoder>, String> {
+    if job.Target == "" return .Ok(.None)
+    const graph = media.ParsePipeline("appsrc name=src format=time ! " + job.Chain + " ! filesink name=out") else problem {
+        return .Err(problem)
+    }
+    const source = graph.Find("src") else { return .Err(tr("Can't write the file")) }
+    discard source.Set("caps", "audio/x-raw,format=S16LE,layout=interleaved,rate=" + format.I64(audioRate()) + ",channels=1")
+    const out = graph.Find("out") else { return .Err(tr("Can't write the file")) }
+    discard out.SetText("location", job.Target)
+    discard graph.SetState(.Playing)
+    .Ok(.Some(encoder { graph = $graph source = $source }))
+}
+
+fn sampleAt(address u64, index i64) i32 {
+    const offset = usize.From(index * 2) else { return 0 }
+    const base = usize.From(address) else { return 0 }
+    // SAFETY: the caller keeps the mapped samples alive and index inside them.
+    unsafe { return i32.From(*pointerFromAddress<*const i16>(base + offset)) }
+}
+
+fn unsigned(value i64) u64 {
+    const converted = u64.From(value) else { return 0 }
+    converted
+}
+
+fn closeEncoder(encode Option<encoder>) void {
+    match encode {
+        Some(found): { discard found.graph.SetState(.Null) }
+        None: {}
+    }
+}
+
+fn transcode(job TranscodeJob, token concurrent.Cancellation, report fn(f64) void) TranscodeResult {
+    const decode = media.ParsePipeline(
+        "uridecodebin name=dec ! audioconvert ! audioresample ! audio/x-raw,format=S16LE,layout=interleaved,rate=" +
+        format.I64(audioRate()) + ",channels=1 ! appsink name=sink sync=false") else problem {
+        return failedTranscode(problem)
+    }
+    const decoder = decode.Find("dec") else { return failedTranscode(tr("Can't read the recording")) }
+    const sink = decode.Find("sink") else { return failedTranscode(tr("Can't read the recording")) }
+    discard decoder.SetText("uri", gio.LocalFileUri(job.Source))
+    const encode = openEncoder(job) else problem { return failedTranscode(problem) }
+    const bus = decode.Bus() else { return failedTranscode(tr("Can't read the recording")) }
+    discard decode.SetState(.Playing)
+    const everything = job.Keep.Len() == 0
+    const keep = voice.SampleSpans(job.Keep, audioRate())
+    var total = if everything { voice.SamplesFromNs(job.Length, audioRate()) } else { 0 }
+    keep.Each(fn(at i32, span voice.Span) void capture(&total) {
+        discard at
+        if span.End > total { total = span.End }
+    })
+    var builder = voice.NewPeakBuilder(2400)
+    var position i64 = 0
+    var written i64 = 0
+    var reported = -1.0
+    var problem = ""
+    while !token.IsRequested() {
+        const pulled = sink.Pull(100000000)
+        const sample = match pulled {
+            Some(found): found
+            None: {
+                if sink.Ended() { break }
+                problem = decodeProblem(bus)
+                if problem != "" { break }
+                continue
+            }
+        }
+        const count = i64.From(sample.Size() / 2) else { break }
+        var parts = voice.KeepInChunk(keep, position, count)
+        if everything { parts.Push(voice.NewSpan(0, count)) }
+        discard sample.WithData(fn(address u64, size u64) bool capture(&builder, parts) {
+            discard size
+            var index = 0
+            while index < parts.Len() {
+                const part = col.At(parts, index)
+                var at = part.Start
+                while at < part.End {
+                    builder.Feed(sampleAt(address, at))
+                    at += 1
+                }
+                index += 1
+            }
+            true
+        })
+        var index = 0
+        while index < parts.Len() {
+            const part = col.At(parts, index)
+            const start = voice.SamplesToNs(written, audioRate())
+            const end = voice.SamplesToNs(written + part.Length(), audioRate())
+            match encode {
+                Some(found): {
+                    discard found.source.PushSamplePart(sample, unsigned(part.Start * 2),
+                        unsigned(part.Length() * 2), unsigned(start), unsigned(end - start))
+                }
+                None: {}
+            }
+            written += part.Length()
+            index += 1
+        }
+        position += count
+        if total > 0 {
+            const fraction = reals.Smaller(1.0, reals.Of(position) / reals.Of(total))
+            if fraction - reported >= 0.02 {
+                reported = fraction
+                report(fraction)
+            }
+        }
+        if !everything && voice.PastAll(keep, position) { break }
+    }
+    discard decode.SetState(.Null)
+    if token.IsRequested() || problem != "" {
+        closeEncoder(encode)
+        if job.Target != "" { discard gio.Unlink(job.Target) }
+        return failedTranscode(problem)
+    }
+    const failure = finishEncoder(encode)
+    if failure != "" {
+        discard gio.Unlink(job.Target)
+        return failedTranscode(failure)
+    }
+    report(1.0)
+    TranscodeResult {
+        Ok = true Problem = "" Duration = voice.SamplesToNs(written, audioRate()) Peaks = builder.Finish()
+    }
+}
+
+fn decodeProblem(bus media.Bus) String {
+    while true {
+        const message = bus.Pop(0) else { break }
+        if message.Name() == "error" return message.Problem().Text
+    }
+    ""
+}
+
+fn finishEncoder(encode Option<encoder>) String {
+    const held = match encode {
+        Some(found): found
+        None: { return "" }
+    }
+    discard held.source.PushEnd()
+    var outcome = tr("Can't write the file")
+    match held.graph.Bus() {
+        Some(bus): {
+            const deadline = gio.GetMonotonicTime() + 60000000
+            while gio.GetMonotonicTime() < deadline {
+                const message = bus.Pop(1000000000) else { continue }
+                const name = message.Name()
+                if name == "eos" {
+                    outcome = ""
+                    break
+                }
+                if name == "error" {
+                    outcome = message.Problem().Text
+                    break
+                }
+            }
+        }
+        None: {}
+    }
+    discard held.graph.SetState(.Null)
+    outcome
+}

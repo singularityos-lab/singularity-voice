@@ -1,0 +1,146 @@
+package main
+
+import keyfile
+import sinty
+import sinty.collections as col
+import sit.gio as gio
+import std.text
+import texts
+import voice
+
+/// A way to turn speech into text: the dictation service, or the command an administrator set.
+enum Transcriber {
+    Dictation
+    Command(texts.List)
+}
+
+fn DictationName() String { "dev.sinty.Dictation" }
+
+fn copiedCommand(argv texts.List) texts.List {
+    var copy = texts.NewList()
+    var at = 0
+    while at < argv.Len() {
+        copy.Append(text.Copy(argv.At(at)))
+        at += 1
+    }
+    copy
+}
+
+/// Copies a transcriber for a job that outlives the caller.
+fn CopyTranscriber(backend Transcriber) Transcriber {
+    match backend {
+        Dictation: .Dictation
+        Command(argv): .Command(copiedCommand(argv))
+    }
+}
+
+fn dictationPresent(bus sinty.Bus) bool {
+    const daemon = "org.freedesktop.DBus"
+    const path = "/org/freedesktop/DBus"
+    match bus.CallSync(daemon, path, daemon, "NameHasOwner", sinty.VariantTuple1(sinty.VariantText(DictationName())), 2000) {
+        Ok(reply): { if reply.At(0).Bool() return true }
+        Err(_): {}
+    }
+    match bus.CallSync(daemon, path, daemon, "ListActivatableNames", sinty.VariantTuple0(), 2000) {
+        Ok(reply): { return reply.At(0).Strings().Contains(DictationName()) }
+        Err(_): {}
+    }
+    false
+}
+
+fn configPath() Option<String> {
+    var folders = texts.NewList()
+    folders.Append(gio.XdgUserConfigDir())
+    const system = gio.XdgSystemConfigDirs()
+    var at = 0
+    while at < system.Len() {
+        folders.Append(col.TextAt(system, at))
+        at += 1
+    }
+    folders.Append("/etc")
+    at = 0
+    while at < folders.Len() {
+        const path = gio.BuildFilename3(folders.At(at), "singularity", "recorder.conf")
+        if gio.FileTest(path, gio.FileTestIsRegular()) return .Some(path)
+        at += 1
+    }
+    .None
+}
+
+fn commandFromConfig() Option<Transcriber> {
+    const path = configPath() else { return .None }
+    const file = keyfile.Open(path, keyfile.NoFlags()) else {
+        gio.Warning("singularity-voice", "Recorder: cannot read " + path)
+        return .None
+    }
+    if !file.HasKey("Transcription", "Command") return .None
+    const command = file.String("Transcription", "Command") else { return .None }
+    const argv = sinty.ShellSplit(command)
+    if argv.Len() == 0 return .None
+    .Some(.Command($argv))
+}
+
+/// Finds a way to transcribe on this computer, if there is one.
+fn LocateTranscriber(bus Option<sinty.Bus>) Option<Transcriber> {
+    match bus {
+        Some(connection): { if dictationPresent(connection) return .Some(.Dictation) }
+        None: {}
+    }
+    commandFromConfig()
+}
+
+fn withoutRemoteName(message String) String {
+    if !text.StartsWith(message, "GDBus.Error:") return text.Copy(message)
+    const at = text.Find(message, ": ") else { return text.Copy(message) }
+    texts.Slice(message, at + 2, u64.From(text.ByteLen(message)))
+}
+
+/// Reads the speech of a sound file; the handler gets the text, or a reason it could not be read.
+fn Transcribe(
+    backend Transcriber,
+    bus Option<sinty.Bus>,
+    path String,
+    language String,
+    $done fn(Result<String, String>) void
+) void {
+    match backend {
+        Dictation: {
+            const connection = bus else {
+                done(.Err(tr("Transcription unavailable")))
+                return
+            }
+            connection.Call(DictationName(), "/dev/sinty/Dictation", DictationName(), "TranscribeFile",
+                sinty.VariantTuple2(sinty.VariantText(path), sinty.VariantText(language)), 1800000,
+                fn(reply Option<sinty.Variant>, problem String) void capture($done) {
+                    match reply {
+                        Some(found): { done(.Ok(texts.Trim(found.At(0).Text()))) }
+                        None: { done(.Err(withoutRemoteName(problem))) }
+                    }
+                })
+        }
+        Command(argv): {
+            var command = texts.NewList()
+            const spoken = if language == "" { "auto" } else { text.Copy(language) }
+            var at = 0
+            while at < argv.Len() {
+                command.Append(texts.Replace(texts.Replace(argv.At(at), "%f", path), "%l", spoken))
+                at += 1
+            }
+            const started = sinty.RunWithResult<Result<sinty.CommandResult, String>>(
+                fn() Result<sinty.CommandResult, String> capture($command) { sinty.RunCommand(command, 0) },
+                fn(result Result<sinty.CommandResult, String>) void capture($done) {
+                    match result {
+                        Ok(output): {
+                            if !output.Succeeded {
+                                done(.Err(tr("The speech engine stopped unexpectedly")))
+                                return
+                            }
+                            done(.Ok(voice.CleanTranscript(output.Output)))
+                        }
+                        Err(problem): { done(.Err(problem)) }
+                    }
+                })
+            if !started { gio.Warning("singularity-voice", "Recorder: cannot start a worker") }
+        }
+    }
+}

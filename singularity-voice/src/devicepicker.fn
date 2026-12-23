@@ -1,0 +1,134 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sit
+import std.text
+
+struct pickerState {
+    checks col.Map<sit.CheckButton>
+    syncing bool
+}
+
+@threadlocal
+var pickers col.Map<pickerState> = col.NewMap<pickerState>()
+
+/// A list of the inputs to record from.
+struct DevicePicker {
+    Root sit.Box
+    options sit.Box
+
+    fn key(self) String { sinty.WidgetKey(self.Root) }
+
+    fn syncing(self) bool {
+        const id = self.key()
+        pickers.With(fn(all col.Map<pickerState>) bool capture(id) {
+            var found = false
+            discard all.Visit(id, fn(state pickerState) void capture(&found) { found = state.syncing })
+            found
+        })
+    }
+
+    fn setSyncing(self, syncing bool) void {
+        const id = self.key()
+        pickers.Edit(fn(&all col.Map<pickerState>) void capture(id, syncing) {
+            discard all.Edit(id, fn(&state pickerState) void capture(syncing) { state.syncing = syncing })
+        })
+    }
+
+    fn syncActive(self) void {
+        const active = FindDevice(settings().GetString("input-device")).Id
+        const id = self.key()
+        const list = InputDevices()
+        self.setSyncing(true)
+        var at = 0
+        while at < list.Len() {
+            const device = col.At(list, at)
+            at += 1
+            const wanted = text.Copy(device.Id)
+            const check = pickers.With(fn(all col.Map<pickerState>) Option<sit.CheckButton> capture(id, wanted) {
+                var found Option<sit.CheckButton> = .None
+                discard all.Visit(id, fn(state pickerState) void capture(wanted, &found) {
+                    discard state.checks.Visit(wanted, fn(button sit.CheckButton) void capture(&found) { found = .Some(button) })
+                })
+                found
+            }) else { continue }
+            check.SetActive(device.Id == active)
+        }
+        self.setSyncing(false)
+    }
+
+    fn rebuild(self, chosen sinty.Action) void {
+        while true {
+            const child = self.options.GetFirstChild() else { break }
+            self.options.Remove(child)
+        }
+        var checks = col.NewMap<sit.CheckButton>()
+        var group Option<sit.CheckButton> = .None
+        const list = InputDevices()
+        var at = 0
+        while at < list.Len() {
+            const device = col.At(list, at)
+            at += 1
+            const check = sit.NewCheckButtonWithLabel(device.Label)
+            check.AddCssClass("voice-device-option")
+            match group {
+                Some(first): { check.SetGroup(first) }
+                None: { group = .Some(check) }
+            }
+            const id = text.Copy(device.Id)
+            const picker = DevicePicker { Root = self.Root options = self.options }
+            const done = chosen.Clone()
+            discard check.OnToggled(fn() void capture(check, picker, $id, $done) {
+                if picker.syncing() || !check.GetActive() return
+                if settings().GetString("input-device") != id { settings().SetString("input-device", id) }
+                done.Call()
+            })
+            checks.Set(device.Id, check)
+            self.options.Append(check)
+        }
+        const key = self.key()
+        var pending Option<col.Map<sit.CheckButton>> = .Some($checks)
+        pickers.Edit(fn(&all col.Map<pickerState>) void capture(key, &pending) {
+            const fresh = replace pending with .None else { return }
+            all.Set(key, pickerState { checks = $fresh syncing = false })
+        })
+        self.syncActive()
+    }
+}
+
+/// The name of the input recordings are made from.
+fn CurrentDeviceLabel() String { FindDevice(settings().GetString("input-device")).Label }
+
+fn NewDevicePicker($chosen fn() void) DevicePicker {
+    const root = sit.NewBox(.Vertical, 2)
+    root.SetMarginTop(6)
+    root.SetMarginBottom(6)
+    root.SetMarginStart(6)
+    root.SetMarginEnd(6)
+    root.AddCssClass("voice-device-picker")
+    const heading = sit.NewLabel(tr("Record From"))
+    heading.AddCssClass("heading")
+    heading.SetXalign(0.0)
+    heading.SetMarginStart(6)
+    heading.SetMarginBottom(4)
+    root.Append(heading)
+    const options = sit.NewBox(.Vertical, 2)
+    root.Append(options)
+    const picker = DevicePicker { Root = root options = options }
+    const done = sinty.NewAction($chosen)
+    const again = done.Clone()
+    OnDevicesChanged(fn() void capture(picker, $again) {
+        if picker.Root.IsAlive() { picker.rebuild(again) }
+    })
+    discard settings().OnChanged("input-device", fn(key String) void capture(picker) {
+        discard key
+        if picker.Root.IsAlive() { picker.syncActive() }
+    })
+    const key = picker.key()
+    discard root.OnDestroy(fn() void capture($key) {
+        pickers.Edit(fn(&all col.Map<pickerState>) void capture(key) { discard all.Remove(key) })
+    })
+    picker.rebuild(done)
+    picker
+}

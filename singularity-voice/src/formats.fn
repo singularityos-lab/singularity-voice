@@ -1,0 +1,104 @@
+package main
+
+import sinty.collections as col
+import sinty.media as media
+import std.text
+
+/// A file format recordings can be written in, with the elements that encode it.
+struct ExportFormat implements col.Cloner<ExportFormat> {
+    Id String
+    Label String
+    Extension String
+    Mime String
+    Chain String
+
+    fn Clone(self) ExportFormat {
+        ExportFormat {
+            Id = text.Copy(self.Id) Label = text.Copy(self.Label) Extension = text.Copy(self.Extension)
+            Mime = text.Copy(self.Mime) Chain = text.Copy(self.Chain)
+        }
+    }
+}
+
+@threadlocal
+var knownFormats Option<col.Vec<ExportFormat>> = .None
+
+fn newFormat(id String, label String, extension String, mime String, chain String) ExportFormat {
+    ExportFormat { Id = id Label = label Extension = extension Mime = mime Chain = chain }
+}
+
+fn aacEncoder() String {
+    if media.HasElement("fdkaacenc") return "fdkaacenc"
+    if media.HasElement("avenc_aac") return "avenc_aac"
+    if media.HasElement("voaacenc") return "voaacenc"
+    if media.HasElement("faac") return "faac"
+    ""
+}
+
+fn installedFormats() col.Vec<ExportFormat> {
+    var list = col.NewVec<ExportFormat>()
+    if media.HasElement("opusenc") && media.HasElement("oggmux") {
+        list.Push(newFormat("opus", tr("Opus"), "ogg", "audio/ogg",
+            "audioconvert ! audioresample ! opusenc bitrate=96000 ! oggmux"))
+    }
+    const aac = aacEncoder()
+    if aac != "" && media.HasElement("mp4mux") {
+        list.Push(newFormat("m4a", tr("AAC (M4A)"), "m4a", "audio/mp4",
+            "audioconvert ! audioresample ! " + aac + " bitrate=128000 ! mp4mux"))
+    }
+    if media.HasElement("lamemp3enc") {
+        const tagger = if media.HasElement("id3v2mux") { " ! id3v2mux" } else { "" }
+        list.Push(newFormat("mp3", tr("MP3"), "mp3", "audio/mpeg",
+            "audioconvert ! audioresample ! lamemp3enc target=bitrate bitrate=192 cbr=true" + tagger))
+    }
+    if media.HasElement("flacenc") {
+        list.Push(newFormat("flac", tr("FLAC"), "flac", "audio/flac", "audioconvert ! flacenc"))
+    }
+    if media.HasElement("wavenc") {
+        list.Push(newFormat("wav", tr("WAV"), "wav", "audio/wav", "audioconvert ! wavenc"))
+    }
+    list
+}
+
+/// Lists the formats whose encoders are installed.
+fn AvailableFormats() col.Vec<ExportFormat> {
+    const known = knownFormats.With(fn(held Option<col.Vec<ExportFormat>>) Option<col.Vec<ExportFormat>> {
+        match held {
+            Some(list): .Some(col.CloneVec(list))
+            None: .None
+        }
+    })
+    match known {
+        Some(list): { return $list }
+        None: {}
+    }
+    const list = installedFormats()
+    var pending Option<col.Vec<ExportFormat>> = .Some(col.CloneVec(list))
+    knownFormats.Edit(fn(&held Option<col.Vec<ExportFormat>>) void capture(&pending) {
+        held = replace pending with .None
+    })
+    list
+}
+
+fn FindFormat(id String) Option<ExportFormat> {
+    const list = AvailableFormats()
+    var at = 0
+    while at < list.Len() {
+        const format = col.At(list, at)
+        if format.Id == id return .Some($format)
+        at += 1
+    }
+    .None
+}
+
+/// The format new recordings are kept in.
+fn RecordingFormat() ExportFormat {
+    newFormat("opus", tr("Opus"), "ogg", "audio/ogg",
+        "audioconvert ! audioresample ! opusenc bitrate=64000 ! oggmux")
+}
+
+/// The format speech programs read.
+fn SpeechFormat() ExportFormat {
+    newFormat("speech", "WAV 16 kHz", "wav", "audio/wav",
+        "audioconvert ! audioresample ! audio/x-raw,format=S16LE,rate=16000,channels=1 ! wavenc")
+}

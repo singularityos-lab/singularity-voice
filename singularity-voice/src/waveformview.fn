@@ -1,0 +1,420 @@
+package main
+
+import reals
+import sinty
+import sinty.collections as col
+import sit
+import std.format
+import voice
+
+fn waveBar() f64 { 3.0 }
+
+fn waveGap() f64 { 2.0 }
+
+fn waveHandle() f64 { 14.0 }
+
+fn recordRed(alpha f64) sinty.Color { colorOf("#e01b24", alpha) }
+
+fn colorOf(spec String, alpha f64) sinty.Color {
+    const parsed = sinty.ParseColor(spec) else { return sinty.Rgba(0.0, 0.0, 0.0, alpha) }
+    sinty.Rgba(parsed.Red, parsed.Green, parsed.Blue, alpha)
+}
+
+enum WaveMode {
+    Live
+    Playback
+    Trim
+}
+
+enum waveDrag {
+    Idle
+    Start
+    End
+    Seek
+    Select
+}
+
+struct waveState {
+    mode WaveMode
+    duration i64
+    position i64
+    range Option<voice.TrimRange>
+    trimMode voice.TrimMode
+    peaks col.Vec<f64>
+    live col.Vec<f64>
+    dragging waveDrag
+    dragFrom f64
+    onSeek Option<sinty.Callback<i64>>
+    onRange Option<sinty.Action>
+}
+
+@threadlocal
+var waves col.Map<waveState> = col.NewMap<waveState>()
+
+@threadlocal
+var waveSerial u64 = 0
+
+/// Draws the loudness of a recording: live, during playback, or with the handles that trim it.
+struct WaveformView {
+    Widget sinty.CustomWidget
+    key u64
+
+    fn change(self, update fn(&waveState) void) void {
+        const id = format.U64(self.key)
+        waves.Edit(fn(&all col.Map<waveState>) void capture(id, update) { discard all.Edit(id, update) })
+        self.Widget.Redraw()
+    }
+
+    fn read(self, use fn(waveState) void) void {
+        const id = format.U64(self.key)
+        waves.With(fn(all col.Map<waveState>) void capture(id, use) { discard all.Visit(id, use) })
+    }
+
+    fn SetMode(self, mode WaveMode) void {
+        self.change(fn(&state waveState) void capture(mode) { state.mode = mode })
+    }
+
+    fn mode(self) WaveMode {
+        var found WaveMode = .Playback
+        self.read(fn(state waveState) void capture(&found) { found = state.mode })
+        found
+    }
+
+    fn SetDuration(self, duration i64) void {
+        self.change(fn(&state waveState) void capture(duration) { state.duration = duration })
+    }
+
+    fn duration(self) i64 {
+        var found i64 = 0
+        self.read(fn(state waveState) void capture(&found) { found = state.duration })
+        found
+    }
+
+    fn SetPosition(self, position i64) void {
+        if self.Position() == position return
+        self.change(fn(&state waveState) void capture(position) { state.position = position })
+    }
+
+    fn Position(self) i64 {
+        var found i64 = 0
+        self.read(fn(state waveState) void capture(&found) { found = state.position })
+        found
+    }
+
+    fn SetTrimMode(self, mode voice.TrimMode) void {
+        self.change(fn(&state waveState) void capture(mode) { state.trimMode = mode })
+    }
+
+    /// The part between the handles, if there are handles.
+    fn Range(self) Option<voice.TrimRange> {
+        var found Option<voice.TrimRange> = .None
+        self.read(fn(state waveState) void capture(&found) { found = state.range })
+        found
+    }
+
+    fn SetRange(self, range Option<voice.TrimRange>) void {
+        self.change(fn(&state waveState) void capture(range) { state.range = range })
+    }
+
+    /// Moves the handles and tells the listener.
+    fn EditRange(self, change fn(&voice.TrimRange) void) void {
+        const before = self.Range() else { return }
+        var range = before
+        change(&range)
+        if range.Start == before.Start && range.End == before.End return
+        self.SetRange(.Some(range))
+        var handler Option<sinty.Action> = .None
+        self.read(fn(state waveState) void capture(&handler) { handler = clonedAction(state.onRange) })
+        const changed = handler else { return }
+        changed.Call()
+    }
+
+    fn OnRangeChanged(self, $handler fn() void) void {
+        var pending Option<sinty.Action> = .Some(sinty.NewAction($handler))
+        self.change(fn(&state waveState) void capture(&pending) { state.onRange = replace pending with .None })
+    }
+
+    fn OnSeek(self, $handler fn(i64) void) void {
+        var pending Option<sinty.Callback<i64>> = .Some(sinty.NewCallback<i64>($handler))
+        self.change(fn(&state waveState) void capture(&pending) { state.onSeek = replace pending with .None })
+    }
+
+    fn seek(self, position i64) void {
+        var handler Option<sinty.Callback<i64>> = .None
+        self.read(fn(state waveState) void capture(&handler) { handler = clonedCallback<i64>(state.onSeek) })
+        const requested = handler else { return }
+        requested.Call(position)
+    }
+
+    fn SetPeaks(self, values col.Vec<f64>) void {
+        self.change(fn(&state waveState) void capture(values) { state.peaks = voice.CopyPeaks(values) })
+    }
+
+    fn ResetLive(self) void {
+        self.change(fn(&state waveState) void { state.live = col.NewVec<f64>() })
+    }
+
+    fn PushLive(self, value f64) void {
+        self.change(fn(&state waveState) void capture(value) { state.live.Push(value) })
+    }
+
+    fn width(self) f64 { f64.From(self.Widget.Widget.GetWidth()) }
+
+    fn timeFor(self, x f64) i64 {
+        const width = self.width()
+        const duration = self.duration()
+        if width <= 0.0 || duration <= 0 return 0
+        reals.Whole(reals.Clamped(x / width, 0.0, 1.0) * reals.Of(duration))
+    }
+
+    fn setDrag(self, kind waveDrag) void {
+        self.change(fn(&state waveState) void capture(kind) { state.dragging = kind })
+    }
+
+    fn beginDrag(self, x f64) void {
+        self.change(fn(&state waveState) void capture(x) { state.dragFrom = x })
+        discard self.Widget.Widget.GrabFocus()
+        const mode = self.mode()
+        if mode == .Playback {
+            self.setDrag(.Seek)
+            self.seek(self.timeFor(x))
+            return
+        }
+        const range = self.Range() else { return }
+        if mode != .Trim return
+        const width = self.width()
+        const duration = self.duration()
+        const start = placeOf(range.Start, duration, width)
+        const end = placeOf(range.End, duration, width)
+        if reals.Abs(x - start) <= waveHandle() && reals.Abs(x - start) <= reals.Abs(x - end) {
+            self.setDrag(.Start)
+            return
+        }
+        if reals.Abs(x - end) <= waveHandle() {
+            self.setDrag(.End)
+            return
+        }
+        self.setDrag(.Select)
+        if width <= 0.0 return
+        self.EditRange(fn(&edited voice.TrimRange) void capture(x, width) { edited.SetFraction(x / width, x / width) })
+    }
+
+    fn updateDrag(self, offset f64) void {
+        var kind waveDrag = .Idle
+        var from = 0.0
+        self.read(fn(state waveState) void capture(&kind, &from) {
+            kind = state.dragging
+            from = state.dragFrom
+        })
+        const x = from + offset
+        const time = self.timeFor(x)
+        const width = self.width()
+        match kind {
+            Idle: {}
+            Seek: { self.seek(time) }
+            Start: { self.EditRange(fn(&range voice.TrimRange) void capture(time) { discard range.MoveStart(time) }) }
+            End: { self.EditRange(fn(&range voice.TrimRange) void capture(time) { discard range.MoveEnd(time) }) }
+            Select: {
+                if width <= 0.0 return
+                self.EditRange(fn(&range voice.TrimRange) void capture(from, x, width) {
+                    range.SetFraction(from / width, x / width)
+                })
+            }
+        }
+    }
+
+    fn pressKey(self, key u32, state u32) bool {
+        const left = key == sit.KeyLeft()
+        const right = key == sit.KeyRight()
+        if !left && !right return false
+        const mode = self.mode()
+        match self.Range() {
+            Some(range): {
+                discard range
+                if mode == .Trim {
+                    const half = voice.NsPerSecond() / 2
+                    const delta = if left { 0 - half } else { half }
+                    const end = (state & sit.ModifierTypeShiftMask()) != 0
+                    self.EditRange(fn(&edited voice.TrimRange) void capture(delta, end) {
+                        if end {
+                            discard edited.MoveEnd(edited.End + delta)
+                            return
+                        }
+                        discard edited.MoveStart(edited.Start + delta)
+                    })
+                    return true
+                }
+            }
+            None: {}
+        }
+        const duration = self.duration()
+        if mode != .Playback || duration <= 0 return false
+        const step = voice.NsPerSecond() * 5
+        const position = self.Position()
+        if left {
+            self.seek(if position > step { position - step } else { 0 })
+            return true
+        }
+        self.seek(if position + step < duration { position + step } else { duration })
+        true
+    }
+}
+
+fn placeOf(time i64, duration i64, width f64) f64 {
+    if duration <= 0 return 0.0
+    reals.Of(time) / reals.Of(duration) * width
+}
+
+fn NewWaveformView() WaveformView {
+    const key = waveSerial.Edit(fn(&next u64) u64 {
+        next += 1
+        next
+    })
+    const id = format.U64(key)
+    waves.Edit(fn(&all col.Map<waveState>) void capture(id) {
+        all.Set(id, waveState {
+            mode = .Playback duration = 0 position = 0 range = .None trimMode = .Keep
+            peaks = col.NewVec<f64>() live = col.NewVec<f64>() dragging = .Idle dragFrom = 0.0
+            onSeek = .None onRange = .None
+        })
+    })
+    const shape = WaveformView { Widget = sinty.NewCustomWidget("voice-waveform") key = key }
+    const widget = shape.Widget.Widget
+    widget.AddCssClass("voice-waveform")
+    widget.SetFocusable(true)
+    widget.SetHexpand(true)
+    widget.SetSizeRequest(-1, 120)
+    discard widget.OnDestroy(fn() void capture($id) {
+        waves.Edit(fn(&all col.Map<waveState>) void capture(id) { discard all.Remove(id) })
+    })
+    sinty.OnAccentChanged(widget, fn() void capture(shape) { shape.Widget.Redraw() })
+    const drag = sit.NewGestureDrag()
+    discard drag.OnDragBegin(fn(x f64, y f64) void capture(shape) {
+        discard y
+        shape.beginDrag(x)
+    })
+    discard drag.OnDragUpdate(fn(dx f64, dy f64) void capture(shape) {
+        discard dy
+        shape.updateDrag(dx)
+    })
+    discard drag.OnDragEnd(fn(dx f64, dy f64) void capture(shape) {
+        discard dy
+        shape.updateDrag(dx)
+        shape.setDrag(.Idle)
+    })
+    widget.AddController(drag)
+    const keys = sit.NewEventControllerKey()
+    discard keys.OnKeyPressed(fn(key u32, code u32, state u32) bool capture(shape) {
+        discard code
+        shape.pressKey(key, state)
+    })
+    widget.AddController(keys)
+    sinty.SetAccessibleLabel(widget, tr("Waveform"))
+    shape.Widget.OnDraw(fn(snapshot sinty.Snapshot, width i32, height i32) void capture(shape) {
+        if width <= 0 || height <= 0 return
+        const native = shape.Widget.Widget.GetColor()
+        const color = sinty.Rgba(native.Red, native.Green, native.Blue, native.Alpha)
+        shape.read(fn(state waveState) void capture(snapshot, width, height, color) {
+            drawWave(snapshot, state, f64.From(width), f64.From(height), color)
+        })
+    })
+    shape
+}
+
+struct waveLayout {
+    left f64
+    middle f64
+    half f64
+}
+
+fn drawBars(snapshot sinty.Snapshot, values col.Vec<f64>, from i32, to i32, place waveLayout, color sinty.Color) void {
+    var index = from
+    while index < to {
+        const tall = reals.Larger(col.NumberAt(values, index) * place.half, 1.5)
+        const x = place.left + f64.From(index) * (waveBar() + waveGap())
+        snapshot.FillRounded(color, x, place.middle - tall, waveBar(), tall * 2.0, waveBar() / 2.0)
+        index += 1
+    }
+}
+
+fn slotFor(time i64, duration i64, slots i32) i32 {
+    const whole = reals.Whole(reals.Of(time) / reals.Of(if duration > 1 { duration } else { 1 }) * f64.From(slots))
+    const place = i32.From(whole) else { return slots }
+    if place < 0 return 0
+    if place > slots return slots
+    place
+}
+
+fn slotCount(width f64, bar f64, gap f64) i32 {
+    const count = i32.From(reals.Whole((width + gap) / (bar + gap))) else { return 1 }
+    if count < 1 return 1
+    count
+}
+
+fn drawWave(snapshot sinty.Snapshot, state waveState, w f64, h f64, foreground sinty.Color) void {
+    const accentHex = sinty.CurrentAccentHex()
+    const accent = colorOf(accentHex, 1.0)
+    const dim = sinty.Rgba(foreground.Red, foreground.Green, foreground.Blue, 0.28)
+    const middle = h / 2.0
+    const half = h / 2.0 - 6.0
+    const slots = slotCount(w, waveBar(), waveGap())
+    if state.mode == .Live {
+        drawLive(snapshot, state.live, slots, w, h, dim)
+        return
+    }
+    const values = voice.BucketPeaks(state.peaks, slots)
+    const used = f64.From(slots) * (waveBar() + waveGap()) - waveGap()
+    const place = waveLayout { left = (w - used) / 2.0 middle = middle half = half }
+    if state.mode == .Playback {
+        const played = if state.duration > 0 { slotFor(state.position, state.duration, slots) } else { 0 }
+        drawBars(snapshot, values, 0, played, place, accent)
+        drawBars(snapshot, values, played, slots, place, dim)
+        const x = placeOf(state.position, state.duration, w)
+        snapshot.Fill(accent, reals.Clamped(x, 0.0, w - 2.0), 0.0, 2.0, h)
+        return
+    }
+    const range = state.range else {
+        drawBars(snapshot, values, 0, slots, place, dim)
+        return
+    }
+    const start = slotFor(range.Start, state.duration, slots)
+    const reached = slotFor(range.End, state.duration, slots)
+    const end = if reached < start { start } else { reached }
+    const keep = voice.IsKeep(state.trimMode)
+    const outside = if keep { dim } else { accent }
+    drawBars(snapshot, values, 0, start, place, outside)
+    drawBars(snapshot, values, start, end, place, if keep { accent } else { recordRed(0.55) })
+    drawBars(snapshot, values, end, slots, place, outside)
+    const left = placeOf(range.Start, state.duration, w)
+    const right = placeOf(range.End, state.duration, w)
+    snapshot.Fill(if keep { colorOf(accentHex, 0.12) } else { recordRed(0.10) }, left, 0.0, right - left, h)
+    const handle = if keep { accent } else { recordRed(1.0) }
+    drawHandle(snapshot, left, w, h, handle)
+    drawHandle(snapshot, right, w, h, handle)
+    if state.position <= 0 return
+    const x = placeOf(state.position, state.duration, w)
+    snapshot.Fill(foreground, reals.Clamped(x, 0.0, w - 1.0), 0.0, 1.0, h)
+}
+
+fn drawHandle(snapshot sinty.Snapshot, x f64, w f64, h f64, color sinty.Color) void {
+    const center = reals.Clamped(x, 8.0, w - 8.0)
+    const middle = h / 2.0
+    snapshot.Fill(color, center - 1.5, 0.0, 3.0, h)
+    snapshot.FillRounded(sinty.Rgba(1.0, 1.0, 1.0, 1.0), center - 8.0, middle - 16.0, 16.0, 32.0, 8.0)
+    snapshot.FillRounded(color, center - 6.0, middle - 14.0, 12.0, 28.0, 6.0)
+}
+
+fn drawLive(snapshot sinty.Snapshot, live col.Vec<f64>, slots i32, w f64, h f64, dim sinty.Color) void {
+    const count = if live.Len() < slots { live.Len() } else { slots }
+    var values = col.NewVec<f64>()
+    var index = 0
+    while index < count {
+        values.Push(col.NumberAt(live, live.Len() - count + index))
+        index += 1
+    }
+    const middle = h / 2.0
+    const left = w - f64.From(count) * (waveBar() + waveGap()) + waveGap()
+    drawBars(snapshot, values, 0, count, waveLayout { left = left middle = middle half = middle - 6.0 }, recordRed(1.0))
+    snapshot.Fill(recordRed(0.5), w - 2.0, 4.0, 2.0, h - 8.0)
+    if count < slots { snapshot.Fill(dim, 0.0, middle - 0.5, left, 1.0) }
+}

@@ -1,0 +1,170 @@
+package main
+
+import sinty
+import sinty.collections as col
+import sinty.media as media
+import sit.gio as gio
+import std.text
+import texts
+
+/// A microphone that can be chosen; the one with an empty id follows the system.
+struct InputDevice implements col.Cloner<InputDevice> {
+    Id String
+    Label String
+    Device Option<media.MediaDevice>
+
+    fn Clone(self) InputDevice {
+        InputDevice { Id = text.Copy(self.Id) Label = text.Copy(self.Label) Device = cloneDevice(self.Device) }
+    }
+}
+
+struct devicesState {
+    monitor Option<media.DeviceMonitor>
+    watch Option<media.BusWatch>
+    list col.Vec<InputDevice>
+    listeners col.Vec<sinty.Action>
+}
+
+@threadlocal
+var devices devicesState = devicesState {
+    monitor = .None watch = .None list = col.NewVec<InputDevice>() listeners = col.NewVec<sinty.Action>()
+}
+
+fn cloneDevice(device Option<media.MediaDevice>) Option<media.MediaDevice> {
+    match device {
+        Some(found): .Some(found.Clone())
+        None: .None
+    }
+}
+
+/// Starts to follow the audio inputs of the system.
+fn StartDevices() void {
+    var monitor = media.NewDeviceMonitor()
+    monitor.AddFilter("Audio/Source", "")
+    const watch Option<media.BusWatch> = match monitor.Bus() {
+        Some(bus): .Some(media.WatchBus($bus, fn(message media.Message) void {
+            const name = message.Name()
+            if name != "device-added" && name != "device-removed" return
+            rebuildDevices()
+            announceDevices()
+        }))
+        None: .None
+    }
+    discard monitor.Start()
+    var pendingMonitor Option<media.DeviceMonitor> = .Some($monitor)
+    var pendingWatch = watch
+    devices.Edit(fn(&state devicesState) void capture(&pendingMonitor, &pendingWatch) {
+        state.monitor = replace pendingMonitor with .None
+        state.watch = replace pendingWatch with .None
+    })
+    rebuildDevices()
+}
+
+fn StopDevices() void {
+    var watch Option<media.BusWatch> = .None
+    var monitor Option<media.DeviceMonitor> = .None
+    devices.Edit(fn(&state devicesState) void capture(&watch, &monitor) {
+        watch = replace state.watch with .None
+        monitor = replace state.monitor with .None
+    })
+    watch = .None
+    const held = replace monitor with .None else { return }
+    var stopping = held
+    stopping.Stop()
+}
+
+/// The source SINGULARITY_VOICE_TEST_INPUT names, or an empty text.
+fn TestSource() String { gio.Getenv("SINGULARITY_VOICE_TEST_INPUT") }
+
+/// The output playback goes to.
+fn NewPlaybackSink() Option<media.Element> {
+    if TestSource() == "" return media.NewElement("autoaudiosink")
+    const sink = media.NewElement("fakesink") else { return .None }
+    discard sink.SetFlag("sync", true)
+    .Some($sink)
+}
+
+fn deviceId(device media.MediaDevice) String {
+    match device.Property("node.name") {
+        Some(name): { return name }
+        None: {}
+    }
+    match device.Property("device.name") {
+        Some(name): { return name }
+        None: {}
+    }
+    device.Name()
+}
+
+fn rebuildDevices() void {
+    var list = col.NewVec<InputDevice>()
+    list.Push(InputDevice { Id = "" Label = tr("System Default") Device = .None })
+    if TestSource() != "" { list.Push(InputDevice { Id = "test" Label = tr("Test Input") Device = .None }) }
+    const found = devices.With(fn(state devicesState) col.Vec<media.MediaDevice> { monitoredDevices(state.monitor) })
+    var seen = texts.NewList()
+    var at = 0
+    while at < found.Len() {
+        const device = col.At(found, at)
+        at += 1
+        const monitorClass = match device.Property("device.class") {
+            Some(name): name == "monitor"
+            None: false
+        }
+        const id = deviceId(device)
+        if monitorClass || seen.Contains(id) { continue }
+        seen.Append(text.Copy(id))
+        list.Push(InputDevice { Id = id Label = device.Name() Device = .Some($device) })
+    }
+    var pending Option<col.Vec<InputDevice>> = .Some($list)
+    devices.Edit(fn(&state devicesState) void capture(&pending) {
+        const fresh = replace pending with .None else { return }
+        state.list = $fresh
+    })
+}
+
+fn monitoredDevices(monitor Option<media.DeviceMonitor>) col.Vec<media.MediaDevice> {
+    match monitor {
+        Some(found): found.Devices()
+        None: col.NewVec<media.MediaDevice>()
+    }
+}
+
+fn InputDevices() col.Vec<InputDevice> {
+    devices.With(fn(state devicesState) col.Vec<InputDevice> { col.CloneVec(state.list) })
+}
+
+/// Gives the device with an id, or the system default when it is not connected.
+fn FindDevice(id String) InputDevice {
+    const list = InputDevices()
+    var at = 0
+    while at < list.Len() {
+        const device = col.At(list, at)
+        if device.Id == id return device
+        at += 1
+    }
+    col.At(list, 0)
+}
+
+/// Calls a handler when an input is connected or removed.
+fn OnDevicesChanged($handler fn() void) void {
+    var pending Option<sinty.Action> = .Some(sinty.NewAction($handler))
+    devices.Edit(fn(&state devicesState) void capture(&pending) {
+        const run = replace pending with .None else { return }
+        state.listeners.Push($run)
+    })
+}
+
+fn announceDevices() void {
+    const handlers = devices.With(fn(state devicesState) col.Vec<sinty.Action> {
+        var copies = col.NewVec<sinty.Action>()
+        state.listeners.Each(fn(at i32, item sinty.Action) void capture(&copies) {
+            discard at
+            copies.Push(item.Clone())
+        })
+        copies
+    })
+    handlers.Each(fn(at i32, item sinty.Action) void {
+        discard at
+        item.Call()
+    })
+}

@@ -1,0 +1,24 @@
+package main
+
+import sit.gio as gio
+
+@threadlocal
+var openedSettings Option<gio.Settings> = .None
+
+/// The settings of the application.
+fn settings() gio.Settings {
+    const known = openedSettings.With(fn(held Option<gio.Settings>) Option<gio.Settings> {
+        match held {
+            Some(found): .Some(found.Share())
+            None: .None
+        }
+    })
+    match known {
+        Some(found): { return found }
+        None: {}
+    }
+    const opened = gio.NewSettings("dev.sinty.voice")
+    var pending Option<gio.Settings> = .Some(opened.Share())
+    openedSettings.Edit(fn(&held Option<gio.Settings>) void capture(&pending) { held = replace pending with .None })
+    opened
+}

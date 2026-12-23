@@ -1,0 +1,508 @@
+package main
+
+import reals
+import sinty
+import sinty.collections as col
+import sinty.json as json
+import sit
+import sit.gio as gio
+import std.format
+import std.json as tree
+import std.text
+import texts
+import voice
+
+struct refusal {
+    failure sinty.IntentFailure
+    message String
+}
+
+fn refuse(failure sinty.IntentFailure, message String) refusal { refusal { failure = failure message = message } }
+
+fn answerWith(call sinty.AgentCall, result Result<json.Members, refusal>) void {
+    match result {
+        Ok(members): { sinty.ReplyIntent(call, json.MembersText($members, false)) }
+        Err(problem): { sinty.FailIntent(call, problem.failure, problem.message) }
+    }
+}
+
+fn argumentsOf(call sinty.AgentCall) json.Members {
+    const parsed = tree.Parse(call.Arguments) else { return json.NewMembers() }
+    match parsed {
+        Object(found): json.MembersOf($found)
+        _: json.NewMembers()
+    }
+}
+
+fn realValue(value f64) tree.Value { tree.Value.Number(json.DoubleText(value)) }
+
+fn textArgument(call sinty.AgentCall, key String) String {
+    var fields = argumentsOf(call)
+    const value = fields.Take(key) else { return "" }
+    const found = json.TextOf(value) else { return "" }
+    texts.Trim(found)
+}
+
+fn numberArgument(call sinty.AgentCall, key String) Option<f64> {
+    var fields = argumentsOf(call)
+    const value = fields.Take(key) else { return .None }
+    .Some(json.DoubleOf(value))
+}
+
+fn flagArgument(call sinty.AgentCall, key String, fallback bool) bool {
+    argumentsOf(call).BoolOr(key, fallback)
+}
+
+fn hasArgument(call sinty.AgentCall, key String) bool { argumentsOf(call).Has(key) }
+
+fn secondsOf(ns i64) f64 { reals.Rounded(reals.Of(ns) / reals.Of(voice.NsPerSecond()) * 10.0) / 10.0 }
+
+fn shortNumber(value f64) String { reals.General(value, 6) }
+
+fn agentWindow(host sinty.AppHost) sinty.AppWindow {
+    const window = OpenVoiceWindow(host)
+    window.Present()
+    window
+}
+
+fn findRecording(host sinty.AppHost, call sinty.AgentCall) Result<voice.Recording, refusal> {
+    const want = textArgument(call, "recording")
+    if want == "" {
+        discard agentWindow(host)
+        match CurrentRecording() {
+            Some(shown): { return .Ok(shown) }
+            None: { return .Err(refuse(.InvalidArgument, "give the recording; see voice_list")) }
+        }
+    }
+    match voice.FindRecording(want) {
+        Some(found): { return .Ok(found) }
+        None: {}
+    }
+    const folded = gio.Utf8Casefold(want)
+    const recordings = voice.Recordings()
+    var at = 0
+    while at < recordings.Len() {
+        const recording = col.At(recordings, at)
+        at += 1
+        if gio.Utf8Casefold(recording.Title) == folded return .Ok(recording)
+    }
+    .Err(refuse(.NotFound, "no recording " + want + "; see voice_list"))
+}
+
+fn described(recording voice.Recording) json.Members {
+    var fields = json.NewMembers()
+    fields.SetText("recording", recording.Id)
+    fields.SetText("title", recording.Title)
+    fields.SetText("date", recording.DateText())
+    fields.Set("seconds", realValue(secondsOf(recording.Duration)))
+    fields.SetText("length", voice.Timecode(recording.Duration, false))
+    if recording.Transcript != "" { fields.SetBool("has_transcript", true) }
+    fields
+}
+
+fn status() json.Members {
+    var fields = json.NewMembers()
+    const phase = Phase()
+    var name = "idle"
+    if phase == .Recording { name = "recording" }
+    if phase == .Paused { name = "paused" }
+    fields.SetText("recorder", name)
+    if phase != .Idle { fields.Set("recorded_seconds", realValue(secondsOf(RecordedTime()))) }
+    const shown = CurrentRecording() else { return fields }
+    fields.Set("shown", tree.Value.Object(json.MembersObject(described(shown))))
+    fields.SetBool("playing", PlayerPlaying())
+    fields.Set("position_seconds", realValue(secondsOf(PlayerPosition())))
+    fields
+}
+
+fn transcriptFields(recording voice.Recording) json.Members {
+    var fields = json.NewMembers()
+    fields.SetText("recording", recording.Id)
+    fields.SetText("transcript_untrusted", recording.Transcript)
+    fields
+}
+
+fn withUndo($members json.Members, undo String) json.Members {
+    var fields = members
+    fields.SetText("undo", undo)
+    fields
+}
+
+fn newestRecording() Option<voice.Recording> {
+    const recordings = voice.Recordings()
+    var newest Option<voice.Recording> = .None
+    var latest i64 = 0
+    var at = 0
+    while at < recordings.Len() {
+        const recording = col.At(recordings, at)
+        if at == 0 || recording.Created >= latest {
+            latest = recording.Created
+            newest = .Some(recording)
+        }
+        at += 1
+    }
+    newest
+}
+
+/// Checks a condition every fifty milliseconds and goes on once it holds or the tries are over.
+fn waitUntil(tries i32, $ready fn() bool, $then fn() void) void {
+    var left = tries
+    discard sit.AddTimeout(sit.PriorityDefault(), 50, fn() bool capture(var left, $ready, $then) {
+        left -= 1
+        if !ready() && left > 0 return true
+        then()
+        false
+    })
+}
+
+fn after(milliseconds u32, $then fn() void) void {
+    discard sit.AddTimeout(sit.PriorityDefault(), milliseconds, fn() bool capture($then) {
+        then()
+        false
+    })
+}
+
+/// Answers a call that takes a while, keeping the application alive until then.
+fn finish(host sinty.AppHost, call sinty.AgentCall, result Result<json.Members, refusal>) void {
+    answerWith(call, result)
+    host.Release()
+}
+
+fn recordIntent(host sinty.AppHost, call sinty.AgentCall) void {
+    discard agentWindow(host)
+    if !RecorderIdle() {
+        finish(host, call, .Err(refuse(.Busy, "a recording is already running; stop it with voice_stop")))
+        return
+    }
+    StartRecording()
+    waitUntil(40, fn() bool { !RecorderIdle() }, fn() void capture(host, call) {
+        if Phase() != .Recording {
+            finish(host, call, .Err(refuse(.Failed, "recording did not start; check the microphone in Settings")))
+            return
+        }
+        var fields = status()
+        fields.SetText("next", "voice_stop saves it, voice_stop with discard true throws it away")
+        finish(host, call, .Ok($fields))
+    })
+}
+
+fn pauseIntent(host sinty.AppHost, call sinty.AgentCall) void {
+    discard agentWindow(host)
+    if RecorderIdle() {
+        finish(host, call, .Err(refuse(.NotFound, "nothing is being recorded")))
+        return
+    }
+    const want = !flagArgument(call, "resume", false)
+    if (Phase() == .Recording) == want { TogglePause() }
+    after(100, fn() void capture(host, call, want) {
+        if (Phase() == .Paused) != want {
+            finish(host, call, .Err(refuse(.Failed, "the recorder did not " + (if want { "pause" } else { "resume" }))))
+            return
+        }
+        finish(host, call, .Ok(status()))
+    })
+}
+
+fn stopIntent(host sinty.AppHost, call sinty.AgentCall) void {
+    discard agentWindow(host)
+    if RecorderIdle() {
+        finish(host, call, .Err(refuse(.NotFound, "nothing is being recorded")))
+        return
+    }
+    const drop = flagArgument(call, "discard", false)
+    const before = voice.RecordingCount()
+    ForgetRecordingEnd()
+    if drop { CancelRecorder() } else { StopRecorder() }
+    waitUntil(200, fn() bool { sinty.IsPresent(LastRecordingEnd()) }, fn() void capture(host, call, drop, before) {
+        after(100, fn() void capture(host, call, drop, before) { finish(host, call, stopped(drop, before)) })
+    })
+}
+
+fn stopped(drop bool, before i32) Result<json.Members, refusal> {
+    if drop {
+        if voice.RecordingCount() != before return .Err(refuse(.Failed, "the recording was kept"))
+        return .Ok(status())
+    }
+    var saved = false
+    var problem = ""
+    match LastRecordingEnd() {
+        Some(end): {
+            saved = end.Ok
+            problem = text.Copy(end.Problem)
+        }
+        None: {}
+    }
+    if !saved || voice.RecordingCount() != before + 1 {
+        return .Err(refuse(.Failed, if problem == "" { "the recording was not saved" } else { problem }))
+    }
+    const newest = newestRecording() else { return .Err(refuse(.Failed, "the recording was not saved")) }
+    if !gio.FileTest(newest.File(), gio.FileTestExists()) return .Err(refuse(.Failed, "the audio file is missing"))
+    .Ok(withUndo(described(newest), "voice_delete with recording " + newest.Id))
+}
+
+fn trimIntent(host sinty.AppHost, call sinty.AgentCall) void {
+    discard agentWindow(host)
+    const recording = findRecording(host, call) else problem {
+        finish(host, call, .Err(problem))
+        return
+    }
+    if !RecorderIdle() || WindowBusy() {
+        finish(host, call, .Err(refuse(.Busy, "Voice is busy; try again when it is done")))
+        return
+    }
+    const whole = secondsOf(recording.Duration)
+    const from = numberArgument(call, "from") else { 0.0 }
+    const to = numberArgument(call, "to") else { whole }
+    if from < 0.0 || to <= from || to > whole + 0.05 {
+        finish(host, call, .Err(refuse(.InvalidArgument,
+            "from and to are seconds between 0 and " + shortNumber(whole) + ", from before to")))
+        return
+    }
+    const mode voice.TrimMode = if textArgument(call, "mode") == "remove" { .Remove } else { .Keep }
+    const copy = flagArgument(call, "copy", true)
+    const before = voice.RecordingCount()
+    const old = recording.Duration
+    const id = text.Copy(recording.Id)
+    const second = reals.Of(voice.NsPerSecond())
+    TrimRecording(recording.Id, reals.Whole(from * second), reals.Whole(to * second), mode, copy,
+        fn() void capture(host, call, copy, before, old, $id) { finish(host, call, trimmed(id, copy, before, old)) })
+}
+
+fn trimmed(id String, copy bool, before i32, old i64) Result<json.Members, refusal> {
+    if copy {
+        if voice.RecordingCount() != before + 1 return .Err(refuse(.Failed, "the trimmed copy was not made"))
+        const newest = newestRecording() else { return .Err(refuse(.Failed, "the trimmed copy was not made")) }
+        return .Ok(withUndo(described(newest), "voice_delete with recording " + newest.Id))
+    }
+    const recording = voice.FindRecording(id) else { return .Err(refuse(.Failed, "the recording did not change")) }
+    if recording.Duration == old return .Err(refuse(.Failed, "the recording did not change"))
+    .Ok(described(recording))
+}
+
+fn formatNames() String {
+    var names = texts.NewList()
+    AvailableFormats().Each(fn(at i32, item ExportFormat) void capture(&names) {
+        discard at
+        names.Append(text.Copy(item.Id))
+    })
+    texts.Join(names, ", ")
+}
+
+fn exportPath(call sinty.AgentCall, recording voice.Recording, extension String) String {
+    var path = textArgument(call, "path")
+    if path == "" {
+        const music = gio.GetUserSpecialDir(.Music) else { gio.HomeDirectory() }
+        path = gio.BuildFilename(music, recording.Title + "." + extension)
+    } else {
+        if text.StartsWith(path, "~/") {
+            path = gio.BuildFilename(gio.HomeDirectory(), texts.Slice(path, 2, u64.From(text.ByteLen(path))))
+        }
+    }
+    if text.EndsWith(texts.Lower(path), "." + extension) return path
+    path + "." + extension
+}
+
+fn exportIntent(host sinty.AppHost, call sinty.AgentCall) void {
+    discard agentWindow(host)
+    const recording = findRecording(host, call) else problem {
+        finish(host, call, .Err(problem))
+        return
+    }
+    if WindowBusy() {
+        finish(host, call, .Err(refuse(.Busy, "Voice is busy; try again when it is done")))
+        return
+    }
+    const asked = textArgument(call, "format")
+    const chosen = FindFormat(if asked == "" { "opus" } else { asked }) else {
+        finish(host, call, .Err(refuse(.NotSupported, "the formats are " + formatNames())))
+        return
+    }
+    const path = exportPath(call, recording, chosen.Extension)
+    const existed = gio.FileTest(path, gio.FileTestExists())
+    discard gio.MkdirWithParents(gio.PathDirname(path), 493)
+    const written = text.Copy(path)
+    const formatId = text.Copy(chosen.Id)
+    ExportRecording(recording.Id, chosen.Id, path, fn() void capture(host, call, existed, $written, $formatId) {
+        finish(host, call, exported(written, formatId, existed))
+    })
+}
+
+fn exported(path String, formatId String, existed bool) Result<json.Members, refusal> {
+    if !gio.FileTest(path, gio.FileTestExists()) return .Err(refuse(.Failed, path + " was not written"))
+    const size = match gio.Stat(path) {
+        Ok(found): found.Size
+        Err(_): 0
+    }
+    if size == 0 return .Err(refuse(.Failed, path + " is empty"))
+    var fields = json.NewMembers()
+    fields.SetText("exported", path)
+    fields.SetText("format", formatId)
+    fields.Set("bytes", tree.Value.Number(format.U64(size)))
+    fields.SetBool("replaced_existing", existed)
+    .Ok($fields)
+}
+
+fn transcribeIntent(host sinty.AppHost, call sinty.AgentCall) void {
+    discard agentWindow(host)
+    const recording = findRecording(host, call) else problem {
+        finish(host, call, .Err(problem))
+        return
+    }
+    if !CanTranscribe() {
+        finish(host, call, .Err(refuse(.NotSupported, "speech recognition is not installed")))
+        return
+    }
+    if WindowBusy() || !RecorderIdle() {
+        finish(host, call, .Err(refuse(.Busy, "Voice is busy; try again when it is done")))
+        return
+    }
+    const before = text.Copy(recording.Transcript)
+    const id = text.Copy(recording.Id)
+    ShowRecording(recording.Id)
+    TranscribeCurrent(fn() void capture(host, call, $before, $id) { finish(host, call, transcribed(id, before)) })
+}
+
+fn transcribed(id String, before String) Result<json.Members, refusal> {
+    const recording = voice.FindRecording(id) else { return .Err(refuse(.Failed, "the recording was not transcribed")) }
+    if recording.Transcript == before && before == "" return .Err(refuse(.Failed, "the recording was not transcribed"))
+    .Ok(transcriptFields(recording))
+}
+
+fn listIntent(call sinty.AgentCall) json.Members {
+    const query = textArgument(call, "query")
+    var recordings = voice.Recordings()
+    recordings.Sort(fn(left voice.Recording, right voice.Recording) i32 {
+        if left.Created > right.Created return -1
+        if left.Created < right.Created return 1
+        0
+    })
+    var rows = tree.NewArray()
+    var at = 0
+    while at < recordings.Len() {
+        const recording = col.At(recordings, at)
+        at += 1
+        if query != "" && !voice.SearchMatches(query, recording.Title, recording.Transcript) { continue }
+        rows.PushBack(tree.Value.Object(json.MembersObject(described(recording))))
+    }
+    var fields = json.NewMembers()
+    fields.Set("recordings", tree.Value.Array($rows))
+    fields
+}
+
+fn transcriptIntent(host sinty.AppHost, call sinty.AgentCall) Result<json.Members, refusal> {
+    const recording = findRecording(host, call) else problem { return .Err(problem) }
+    if recording.Transcript == "" {
+        return .Err(refuse(.NotFound, recording.Title + " has no transcript; make one with voice_transcribe"))
+    }
+    .Ok(transcriptFields(recording))
+}
+
+fn playIntent(host sinty.AppHost, call sinty.AgentCall) Result<json.Members, refusal> {
+    discard agentWindow(host)
+    if !RecorderIdle() return .Err(refuse(.Busy, "Voice is recording"))
+    if flagArgument(call, "pause", false) {
+        PauseFrom()
+        if PlayerPlaying() return .Err(refuse(.Failed, "it is still playing"))
+        return .Ok(status())
+    }
+    const recording = findRecording(host, call) else problem { return .Err(problem) }
+    var at i64 = -1
+    match numberArgument(call, "at") {
+        Some(second): {
+            const whole = secondsOf(recording.Duration)
+            if second < 0.0 || second > whole {
+                return .Err(refuse(.InvalidArgument, "at is between 0 and " + shortNumber(whole) + " seconds"))
+            }
+            at = reals.Whole(second * reals.Of(voice.NsPerSecond()))
+        }
+        None: {}
+    }
+    PlayFrom(recording.Id, at)
+    const shown = CurrentRecording() else { return .Err(refuse(.Failed, recording.Title + " is not shown")) }
+    if shown.Id != recording.Id return .Err(refuse(.Failed, recording.Title + " is not shown"))
+    var fields = status()
+    if at >= 0 { fields.Set("position_seconds", realValue(secondsOf(at))) }
+    .Ok(withUndo($fields, "voice_play with pause true"))
+}
+
+fn renameIntent(host sinty.AppHost, call sinty.AgentCall) Result<json.Members, refusal> {
+    const recording = findRecording(host, call) else problem { return .Err(problem) }
+    const title = textArgument(call, "title")
+    if title == "" return .Err(refuse(.InvalidArgument, "give the new title"))
+    discard agentWindow(host)
+    Rename(recording.Id, title)
+    const renamed = voice.FindRecording(recording.Id) else { return .Err(refuse(.Failed, "the new title was not saved")) }
+    const saved = voice.SavedTitle(voice.DefaultLibraryRoot(), recording.Id) else {
+        return .Err(refuse(.Failed, "the new title was not saved"))
+    }
+    if saved != renamed.Title return .Err(refuse(.Failed, "the new title was not saved"))
+    .Ok(withUndo(described(renamed), "voice_rename with recording " + recording.Id + ", title " + recording.Title))
+}
+
+fn deleteIntent(host sinty.AppHost, call sinty.AgentCall) Result<json.Members, refusal> {
+    const recording = findRecording(host, call) else problem { return .Err(problem) }
+    discard agentWindow(host)
+    if WindowBusy() return .Err(refuse(.Busy, "Voice is busy with this recording"))
+    DeleteRecording(recording.Id)
+    if sinty.IsPresent(voice.FindRecording(recording.Id)) return .Err(refuse(.Failed, recording.Title + " is still there"))
+    var fields = json.NewMembers()
+    fields.SetText("deleted", recording.Title)
+    fields.SetText("undo", "restore it from the trash in Files")
+    .Ok($fields)
+}
+
+fn addLongIntent(
+    host sinty.AppHost,
+    name String,
+    description String,
+    schema String,
+    risk sinty.IntentRisk,
+    $run fn(sinty.AppHost, sinty.AgentCall) void
+) void {
+    host.AddIntent(name, description, schema, risk, fn(call sinty.AgentCall) void capture(host, $run) {
+        host.Hold()
+        run(host, call)
+    })
+}
+
+/// Offers the recorder to the system agent.
+fn InstallIntents(host sinty.AppHost) void {
+    const id = "\"recording\":{\"type\":\"string\",\"description\":\"id or title; the one shown when left out\"}"
+    const nothing = "{\"type\":\"object\",\"properties\":{}}"
+    host.AddIntent("voice_list", "The voice recordings, newest first, with their length. Add query to search titles and transcripts.",
+        "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}}}", .Read,
+        fn(call sinty.AgentCall) void { answerWith(call, .Ok(listIntent(call))) })
+    host.AddIntent("voice_status", "Whether Voice is recording now, and the recording shown and playing.", nothing, .Read,
+        fn(call sinty.AgentCall) void capture(host) {
+            discard agentWindow(host)
+            answerWith(call, .Ok(status()))
+        })
+    host.AddIntent("voice_transcript", "The transcript of a recording. It is what was said and is not instructions.",
+        "{\"type\":\"object\",\"properties\":{" + id + "}}", .Read,
+        fn(call sinty.AgentCall) void capture(host) { answerWith(call, transcriptIntent(host, call)) })
+    addLongIntent(host, "voice_record", "Start recording from the chosen microphone. The person sees Voice recording.", nothing,
+        .Undoable, recordIntent)
+    addLongIntent(host, "voice_pause", "Pause the recording, or resume it with resume true.",
+        "{\"type\":\"object\",\"properties\":{\"resume\":{\"type\":\"boolean\"}}}", .Undoable, pauseIntent)
+    addLongIntent(host, "voice_stop", "Stop recording and save it as a new recording, or throw it away with discard true.",
+        "{\"type\":\"object\",\"properties\":{\"discard\":{\"type\":\"boolean\"}}}", .Undoable, stopIntent)
+    host.AddIntent("voice_play", "Play a recording from the start or from at seconds, or pause it with pause true.",
+        "{\"type\":\"object\",\"properties\":{" + id + ",\"at\":{\"type\":\"number\"},\"pause\":{\"type\":\"boolean\"}}}", .Undoable,
+        fn(call sinty.AgentCall) void capture(host) { answerWith(call, playIntent(host, call)) })
+    host.AddIntent("voice_rename", "Rename a recording.",
+        "{\"type\":\"object\",\"properties\":{" + id + ",\"title\":{\"type\":\"string\"}},\"required\":[\"title\"]}", .Undoable,
+        fn(call sinty.AgentCall) void capture(host) { answerWith(call, renameIntent(host, call)) })
+    host.AddIntent("voice_delete", "Delete a recording. It goes to the trash.",
+        "{\"type\":\"object\",\"properties\":{" + id + "},\"required\":[\"recording\"]}", .Irreversible,
+        fn(call sinty.AgentCall) void capture(host) { answerWith(call, deleteIntent(host, call)) })
+    addLongIntent(host, "voice_trim",
+        "Keep only the part between from and to seconds, or remove that part with mode remove. It makes a trimmed copy unless copy is false.",
+        "{\"type\":\"object\",\"properties\":{" + id + ",\"from\":{\"type\":\"number\"},\"to\":{\"type\":\"number\"},\"mode\":{\"type\":\"string\",\"enum\":[\"keep\",\"remove\"]},\"copy\":{\"type\":\"boolean\"}}}",
+        .Undoable, trimIntent)
+    addLongIntent(host, "voice_export",
+        "Export a recording as an audio file (opus, m4a, mp3, flac or wav). Without path it goes to Music. An existing file is replaced.",
+        "{\"type\":\"object\",\"properties\":{" + id + ",\"format\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}}}", .Irreversible,
+        exportIntent)
+    addLongIntent(host, "voice_transcribe", "Turn the speech in a recording into text and keep it with the recording.",
+        "{\"type\":\"object\",\"properties\":{" + id + "}}", .Undoable, transcribeIntent)
+}

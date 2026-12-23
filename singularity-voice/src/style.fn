@@ -1,0 +1,62 @@
+package main
+
+import sit
+
+/// Adds the styles of the recorder over the theme.
+fn LoadStyle() void {
+    const display = sit.DisplayGetDefault() else { return }
+    const provider = sit.NewCssProvider()
+    provider.LoadFromString(voiceCss())
+    sit.StyleContextAddProviderForDisplay(display, provider, sit.StyleProviderPriorityUser() + 1)
+}
+
+fn voiceCss() String {
+    ".voice-time {\n" +
+        "    font-size: 56px;\n" +
+        "    font-weight: 300;\n" +
+        "    font-feature-settings: \"tnum\";\n" +
+        "}\n" +
+        "\n" +
+        ".voice-time.paused {\n" +
+        "    opacity: 0.5;\n" +
+        "}\n" +
+        "\n" +
+        ".voice-title {\n" +
+        "    font-size: 24px;\n" +
+        "    font-weight: 700;\n" +
+        "}\n" +
+        "\n" +
+        ".voice-clock {\n" +
+        "    font-feature-settings: \"tnum\";\n" +
+        "}\n" +
+        "\n" +
+        ".voice-row-title {\n" +
+        "    font-weight: 600;\n" +
+        "}\n" +
+        "\n" +
+        ".voice-play {\n" +
+        "    min-width: 56px;\n" +
+        "    min-height: 56px;\n" +
+        "    border-radius: 999px;\n" +
+        "    padding: 0;\n" +
+        "}\n" +
+        "\n" +
+        ".voice-record-dot {\n" +
+        "    min-width: 12px;\n" +
+        "    min-height: 12px;\n" +
+        "    border-radius: 999px;\n" +
+        "    background-color: #e01b24;\n" +
+        "}\n" +
+        "\n" +
+        ".voice-record-dot.paused {\n" +
+        "    background-color: alpha(currentColor, 0.35);\n" +
+        "}\n" +
+        "\n" +
+        ".voice-stage {\n" +
+        "    padding: 36px 40px 40px 40px;\n" +
+        "}\n" +
+        "\n" +
+        ".voice-transcript {\n" +
+        "    padding: 4px 14px 12px 14px;\n" +
+        "}\n"
+}

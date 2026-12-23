@@ -1,0 +1,1821 @@
+package main
+
+import gvariant
+import reals
+import sinty
+import sinty.collections as col
+import sinty.i18n as i18n
+import sit
+import sit.gio as gio
+import std.concurrent
+import std.format
+import std.text
+import texts
+import voice
+
+fn recentLimit() i32 { 6 }
+
+/// The widgets of the open window.
+struct windowParts {
+    window sinty.AppWindow
+    list sit.ListBox
+    search sit.SearchEntry
+    noResults sinty.StatusPage
+    welcome sinty.WelcomePage
+    recentList sit.Box
+    recentEmpty sit.Box
+    animator sinty.ListAnimator
+    stack sit.Stack
+    recTime sit.Label
+    recDevice sit.Label
+    recDot sit.Box
+    recWave WaveformView
+    pause sit.Button
+    title sit.Label
+    meta sit.Label
+    wave WaveformView
+    position sit.Label
+    length sit.Label
+    play sit.Button
+    speed sit.Button
+    transcript sit.Label
+    transcriptRow sit.ListBoxRow
+    transcribeRow sinty.ActionRow
+    transcribe sit.Button
+    copyTranscript sit.Button
+    trimWave WaveformView
+    trimSpan sit.Label
+    trimResult sit.Label
+    trimSwitch sinty.Switcher
+    trimButtons sit.Box
+    trimPlay sit.Button
+    trimCopy sit.Button
+    trimApply sit.Button
+    trimProgress sit.ProgressBar
+    back sit.Button
+    record sit.Button
+    input sit.Button
+    trimBubble sit.Button
+    export sit.Button
+    share sit.Button
+    remove sit.Button
+}
+
+struct windowState {
+    host Option<sinty.AppHost>
+    parts Option<windowParts>
+    welcomeDevices Option<sit.Popover>
+    rows col.Map<RecordingRow>
+    rowIds col.Map<String>
+    cards col.Map<RecordingCard>
+    current String
+    pendingFile String
+    ticking bool
+    sidebarShown bool
+    trimMode voice.TrimMode
+    job Option<concurrent.CancellationSource>
+    working bool
+    transcribing bool
+    transcriber Option<Transcriber>
+    toastCode u64
+    toastActions col.Map<sinty.Action>
+}
+
+@threadlocal
+var ui windowState = windowState {
+    host = .None parts = .None welcomeDevices = .None
+    rows = col.NewMap<RecordingRow>() rowIds = col.NewMap<String>() cards = col.NewMap<RecordingCard>()
+    current = "" pendingFile = "" ticking = false sidebarShown = false trimMode = .Keep
+    job = .None working = false transcribing = false transcriber = .None
+    toastCode = 0 toastActions = col.NewMap<sinty.Action>()
+}
+
+fn parts() Option<windowParts> { ui.With(fn(state windowState) Option<windowParts> { state.parts }) }
+
+/// The window, while it is open.
+fn VoiceWindow() Option<sinty.AppWindow> {
+    const w = parts() else { return .None }
+    .Some(w.window)
+}
+
+fn currentId() String { ui.With(fn(state windowState) String { text.Copy(state.current) }) }
+
+fn setCurrent(id String) void {
+    ui.Edit(fn(&state windowState) void capture(id) { state.current = text.Copy(id) })
+}
+
+/// The recording shown, if there is one.
+fn CurrentRecording() Option<voice.Recording> { voice.FindRecording(currentId()) }
+
+fn jobRunning() bool { ui.With(fn(state windowState) bool { state.working }) }
+
+fn transcribing() bool { ui.With(fn(state windowState) bool { state.transcribing }) }
+
+/// Tells whether an export, a trim or a transcription is running.
+fn WindowBusy() bool { jobRunning() || transcribing() }
+
+/// Tells whether this computer can turn speech into text.
+fn CanTranscribe() bool {
+    ui.With(fn(state windowState) bool {
+        match state.transcriber {
+            Some(_): true
+            None: false
+        }
+    })
+}
+
+fn trimMode() voice.TrimMode { ui.With(fn(state windowState) voice.TrimMode { state.trimMode }) }
+
+fn setTrimMode(mode voice.TrimMode) void {
+    ui.Edit(fn(&state windowState) void capture(mode) { state.trimMode = mode })
+}
+
+fn sessionBus() Option<sinty.Bus> {
+    const host = ui.With(fn(state windowState) Option<sinty.AppHost> { state.host }) else { return .None }
+    host.Application.Bus()
+}
+
+fn margins(widget sit.Widget, vertical i32, horizontal i32) void {
+    widget.SetMarginTop(vertical)
+    widget.SetMarginBottom(vertical)
+    widget.SetMarginStart(horizontal)
+    widget.SetMarginEnd(horizontal)
+}
+
+fn classed(widget sit.Widget, classes [String]) void {
+    var at usize = 0
+    while at < len(classes) {
+        widget.AddCssClass(classes[at])
+        at += 1
+    }
+}
+
+fn clearBox(box sit.Box) void {
+    while true {
+        const child = box.GetFirstChild() else { break }
+        box.Remove(child)
+    }
+}
+
+struct recentPage {
+    root sit.Box
+    list sit.Box
+    empty sit.Box
+}
+
+fn buildRecent() recentPage {
+    const root = sit.NewBox(.Vertical, 12)
+    root.AddCssClass("voice-recent")
+    const title = sit.NewLabel(tr("Recordings"))
+    title.AddCssClass("title-2")
+    title.SetHalign(.Start)
+    const list = sit.NewBox(.Vertical, 0)
+    list.AddCssClass("welcome-page-list")
+    list.SetOverflow(.Hidden)
+    const hint = sinty.NewStatusPage("audio-x-generic", tr("No Recordings Yet"), "")
+    hint.SetCompact(true)
+    const empty = sit.NewBox(.Vertical, 0)
+    empty.AddCssClass("welcome-page-list")
+    empty.Append(hint.Root)
+    root.Append(title)
+    root.Append(list)
+    root.Append(empty)
+    recentPage { root = root list = list empty = empty }
+}
+
+fn buildShowAll(total i32) sit.Button {
+    const button = sit.NewButton()
+    button.SetHasFrame(false)
+    button.AddCssClass("welcome-page-row")
+    const row = sit.NewBox(.Horizontal, 14)
+    margins(row, 12, 14)
+    const label = sit.NewLabel(tr("Show All Recordings"))
+    label.SetXalign(0.0)
+    label.SetHexpand(true)
+    label.AddCssClass("heading")
+    const count = sit.NewLabel(i18n.Fill1(trN("%d recording", "%d recordings", total), format.I32(total)))
+    classed(count, ["caption", "dim-label"])
+    const chevron = sit.NewImageFromIconName("go-next-symbolic")
+    chevron.AddCssClass("dim-label")
+    row.Append(label)
+    row.Append(count)
+    row.Append(chevron)
+    button.SetChild(row)
+    discard button.OnClicked(fn() void { FocusSearch() })
+    button
+}
+
+fn fillRecent() void {
+    const w = parts() else { return }
+    clearBox(w.recentList)
+    var cards = col.NewMap<RecordingCard>()
+    const total = voice.RecordingCount()
+    var at = 0
+    while at < total && at < recentLimit() {
+        const recording = voice.RecordingAt(at) else { break }
+        at += 1
+        const card = NewRecordingCard(recording)
+        const id = text.Copy(recording.Id)
+        discard card.Button.OnClicked(fn() void capture($id) { ShowRecording(id) })
+        AttachRecordingMenu(card.Button.AsWidget(), recording.Id, openRecordingMenu)
+        w.recentList.Append(card.Button)
+        cards.Set(recording.Id, card)
+    }
+    var pending Option<col.Map<RecordingCard>> = .Some($cards)
+    ui.Edit(fn(&state windowState) void capture(&pending) {
+        const fresh = replace pending with .None else { return }
+        state.cards = $fresh
+    })
+    if total > recentLimit() { w.recentList.Append(buildShowAll(total)) }
+    w.recentList.SetVisible(total > 0)
+    w.recentEmpty.SetVisible(total == 0)
+}
+
+fn devicesLine() String { i18n.Fill1(tr("Records from %s"), CurrentDeviceLabel()) }
+
+fn syncDeviceRow() void {
+    const w = parts() else { return }
+    w.welcome.SetActionDescription(1, devicesLine())
+}
+
+fn openWelcomeDevices() void {
+    const w = parts() else { return }
+    const row = w.welcome.ActionWidget(1) else { return }
+    const known = ui.With(fn(state windowState) Option<sit.Popover> { state.welcomeDevices })
+    const popover = match known {
+        Some(found): found
+        None: {
+            const made = sit.NewPopover()
+            const picker = NewDevicePicker(fn() void capture(made) { made.Popdown() })
+            made.SetChild(picker.Root)
+            made.SetPosition(.Bottom)
+            made.SetParent(w.welcome.Root)
+            ui.Edit(fn(&state windowState) void capture(made) { state.welcomeDevices = .Some(made) })
+            made
+        }
+    }
+    const bounds = row.ComputeBounds(w.welcome.Root) else { return }
+    const wide = pixel(bounds.Width)
+    match popover.GetChild() {
+        Some(child): { child.SetSizeRequest(if wide - 24 > 240 { wide - 24 } else { 240 }, -1) }
+        None: {}
+    }
+    popover.SetPointingTo(.Some(sit.Rectangle {
+        X = pixel(bounds.X) Y = pixel(bounds.Y) Width = wide Height = pixel(bounds.Height)
+    }))
+    popover.Popup()
+}
+
+fn buildWelcome(recent recentPage) sinty.WelcomePage {
+    const welcome = sinty.NewWelcomePage("dev.sinty.voice", tr("Recorder"),
+        tr("Record, trim, export and share voice notes, lectures and meetings."))
+    welcome.AddActionWithCaption("media-record", tr("New Recording"),
+        tr("Start recording from the selected microphone"), "Ctrl+R", fn() void { StartRecording() })
+    welcome.AddAction("audio-input-microphone", tr("Choose a Microphone"), devicesLine(),
+        fn() void { openWelcomeDevices() })
+    welcome.SetExtraWidget(recent.root)
+    welcome
+}
+
+struct recordingPage {
+    root sit.Box
+    dot sit.Box
+    device sit.Label
+    time sit.Label
+    wave WaveformView
+    pause sit.Button
+}
+
+fn pill(label String) sit.Button {
+    const button = sit.NewButtonWithLabel(label)
+    button.AddCssClass("pill")
+    button.SetSizeRequest(120, -1)
+    button
+}
+
+fn buildRecording() recordingPage {
+    const root = sit.NewBox(.Vertical, 18)
+    root.AddCssClass("voice-stage")
+    root.SetValign(.Center)
+    const status = sit.NewBox(.Horizontal, 10)
+    status.SetHalign(.Center)
+    const dot = sit.NewBox(.Horizontal, 0)
+    dot.AddCssClass("voice-record-dot")
+    dot.SetValign(.Center)
+    const device = sit.NewLabel("")
+    device.AddCssClass("dim-label")
+    status.Append(dot)
+    status.Append(device)
+    const time = sit.NewLabel("0:00.0")
+    time.AddCssClass("voice-time")
+    const wave = NewWaveformView()
+    wave.SetMode(.Live)
+    wave.Widget.Widget.SetSizeRequest(-1, 150)
+    const controls = sit.NewBox(.Horizontal, 12)
+    controls.SetHalign(.Center)
+    controls.SetMarginTop(12)
+    const drop = pill(tr("Discard"))
+    discard drop.OnClicked(fn() void { ConfirmDiscard() })
+    const pause = pill(tr("Pause"))
+    discard pause.OnClicked(fn() void { TogglePause() })
+    const done = pill(tr("Done"))
+    done.AddCssClass("suggested-action")
+    discard done.OnClicked(fn() void { StopRecorder() })
+    controls.Append(drop)
+    controls.Append(pause)
+    controls.Append(done)
+    root.Append(status)
+    root.Append(time)
+    root.Append(wave.Widget.Widget)
+    root.Append(controls)
+    recordingPage { root = root dot = dot device = device time = time wave = wave pause = pause }
+}
+
+struct detailPage {
+    root sit.ScrolledWindow
+    title sit.Label
+    meta sit.Label
+    wave WaveformView
+    position sit.Label
+    length sit.Label
+    play sit.Button
+    speed sit.Button
+    transcript sit.Label
+    transcriptRow sit.ListBoxRow
+    transcribeRow sinty.ActionRow
+    transcribe sit.Button
+    copy sit.Button
+}
+
+fn clockLabel() sit.Label {
+    const label = sit.NewLabel("0:00")
+    classed(label, ["voice-clock", "dim-label"])
+    label
+}
+
+fn seekButton(icon String, tip String, seconds i64) sit.Button {
+    const button = sit.NewButtonFromIconName(icon)
+    button.SetTooltipText(tip)
+    button.AddCssClass("circular")
+    button.SetValign(.Center)
+    discard button.OnClicked(fn() void capture(seconds) { skip(seconds) })
+    button
+}
+
+/// The menu of playback speeds.
+fn SpeedMenu() sit.Menu {
+    const menu = sit.NewMenu()
+    const speeds = voice.Speeds()
+    var at = 0
+    while at < speeds.Len() {
+        const speed = col.NumberAt(speeds, at)
+        const item = sit.NewMenuItem(.Some(voice.SpeedLabel(speed)), .None)
+        item.SetActionAndTargetValue(.Some("win.speed"), .Some(gvariant.Double(speed)))
+        menu.AppendItem(item)
+        at += 1
+    }
+    menu
+}
+
+fn buildSpeed() sit.Button {
+    const button = sit.NewButtonWithLabel(voice.SpeedLabel(1.0))
+    button.SetTooltipText(tr("Playback Speed"))
+    button.AddCssClass("pill")
+    button.SetValign(.Center)
+    const popover = sit.NewPopoverMenuFromModel(SpeedMenu())
+    popover.AddCssClass("singularity-app-menu")
+    popover.SetParent(button)
+    popover.SetHasArrow(false)
+    discard button.OnClicked(fn() void capture(popover) { popover.Popup() })
+    button
+}
+
+fn buildDetail() detailPage {
+    const box = sit.NewBox(.Vertical, 14)
+    box.AddCssClass("voice-stage")
+    const title = sit.NewLabel("")
+    title.AddCssClass("voice-title")
+    title.SetXalign(0.0)
+    title.SetEllipsize(.End)
+    const meta = sit.NewLabel("")
+    meta.AddCssClass("dim-label")
+    meta.SetXalign(0.0)
+    const heading = sit.NewBox(.Vertical, 2)
+    heading.Append(title)
+    heading.Append(meta)
+    box.Append(heading)
+    const wave = NewWaveformView()
+    wave.SetMode(.Playback)
+    wave.Widget.Widget.SetSizeRequest(-1, 140)
+    wave.Widget.Widget.SetMarginTop(12)
+    box.Append(wave.Widget.Widget)
+
+    const transport = sit.NewCenterBox()
+    const position = clockLabel()
+    const length = clockLabel()
+    const middle = sit.NewBox(.Horizontal, 14)
+    const play = sit.NewButtonFromIconName("media-playback-start-symbolic")
+    classed(play, ["voice-play", "suggested-action"])
+    play.SetTooltipText(tr("Play"))
+    discard play.OnClicked(fn() void { TogglePlay() })
+    middle.Append(seekButton("media-seek-backward-symbolic", tr("Back 10 Seconds"), -10))
+    middle.Append(play)
+    middle.Append(seekButton("media-seek-forward-symbolic", tr("Forward 10 Seconds"), 10))
+    const speed = buildSpeed()
+    const left = sit.NewBox(.Horizontal, 0)
+    left.Append(position)
+    left.SetValign(.Center)
+    const right = sit.NewBox(.Horizontal, 12)
+    right.SetValign(.Center)
+    right.Append(length)
+    right.Append(speed)
+    transport.SetStartWidget(left)
+    transport.SetCenterWidget(middle)
+    transport.SetEndWidget(right)
+    box.Append(transport)
+
+    const group = sinty.NewPreferencesGroup(tr("Transcript"))
+    group.Root.SetMarginTop(18)
+    const copy = sit.NewButtonFromIconName("edit-copy-symbolic")
+    copy.SetTooltipText(tr("Copy Transcript"))
+    discard copy.OnClicked(fn() void { copyTranscript() })
+    group.AddHeaderSuffix(copy)
+    const transcript = sit.NewLabel("")
+    transcript.SetWrap(true)
+    transcript.SetXalign(0.0)
+    transcript.SetSelectable(true)
+    transcript.AddCssClass("voice-transcript")
+    const transcriptRow = sit.NewListBoxRow()
+    transcriptRow.SetActivatable(false)
+    transcriptRow.SetChild(transcript)
+    group.AddRow(transcriptRow)
+    const transcribeRow = sinty.NewActionRow(tr("Transcribe This Recording"), "")
+    transcribeRow.SetIconName("singularity-dictation")
+    const transcribe = sit.NewButtonWithLabel(tr("Transcribe"))
+    transcribe.SetValign(.Center)
+    discard transcribe.OnClicked(fn() void { TranscribeCurrent(fn() void {}) })
+    transcribeRow.AddSuffix(transcribe)
+    group.AddRow(transcribeRow.Row)
+    box.Append(group.Root)
+
+    const scroll = sit.NewScrolledWindow()
+    scroll.SetPolicy(.Never, .Automatic)
+    scroll.SetChild(box)
+    detailPage {
+        root = scroll title = title meta = meta wave = wave position = position length = length play = play
+        speed = speed transcript = transcript transcriptRow = transcriptRow transcribeRow = transcribeRow
+        transcribe = transcribe copy = copy
+    }
+}
+
+struct trimPage {
+    root sit.Box
+    span sit.Label
+    result sit.Label
+    choice sinty.Switcher
+    wave WaveformView
+    progress sit.ProgressBar
+    buttons sit.Box
+    play sit.Button
+    copy sit.Button
+    apply sit.Button
+}
+
+fn buildTrim() trimPage {
+    const root = sit.NewBox(.Vertical, 16)
+    root.AddCssClass("voice-stage")
+    root.SetValign(.Center)
+    const span = sit.NewLabel("")
+    classed(span, ["voice-title", "voice-clock"])
+    const result = sit.NewLabel("")
+    result.AddCssClass("dim-label")
+    const choice = sinty.NewSegmentedControl()
+    choice.AddOption("keep", tr("Keep Selection"))
+    choice.AddOption("remove", tr("Remove Selection"))
+    choice.SetActive("keep")
+    choice.Root.SetHalign(.Center)
+    const wave = NewWaveformView()
+    wave.SetMode(.Trim)
+    wave.Widget.Widget.SetSizeRequest(-1, 150)
+    choice.OnSelected(fn(name String) void capture(wave) {
+        const mode voice.TrimMode = if name == "remove" { .Remove } else { .Keep }
+        setTrimMode(mode)
+        wave.SetTrimMode(mode)
+        syncTrim()
+    })
+    const hint = sit.NewLabel(tr("Drag the handles or across the waveform. The arrow keys move the start, Shift and the arrow keys move the end."))
+    classed(hint, ["dim-label", "caption"])
+    hint.SetWrap(true)
+    hint.SetJustify(.Center)
+    const progress = sit.NewProgressBar()
+    progress.SetVisible(false)
+    const buttons = sit.NewBox(.Horizontal, 12)
+    buttons.SetHalign(.Center)
+    buttons.SetMarginTop(8)
+    const play = pill(tr("Play Selection"))
+    const cancel = pill(tr("Cancel"))
+    const copy = pill(tr("Save as Copy"))
+    const apply = pill(tr("Trim"))
+    apply.AddCssClass("suggested-action")
+    buttons.Append(play)
+    buttons.Append(cancel)
+    buttons.Append(copy)
+    buttons.Append(apply)
+    discard play.OnClicked(fn() void { playSelection() })
+    discard cancel.OnClicked(fn() void { closeTrim() })
+    discard copy.OnClicked(fn() void { trimSelection(true) })
+    discard apply.OnClicked(fn() void { trimSelection(false) })
+    root.Append(span)
+    root.Append(result)
+    root.Append(choice.Root)
+    root.Append(wave.Widget.Widget)
+    root.Append(hint)
+    root.Append(progress)
+    root.Append(buttons)
+    trimPage {
+        root = root span = span result = result choice = choice wave = wave progress = progress buttons = buttons
+        play = play copy = copy apply = apply
+    }
+}
+
+fn dateGroup(created i64) String {
+    const date = gio.NewDateTimeFromUnixLocal(created) else { return "" }
+    const now = gio.NewDateTimeNowLocal() else { return "" }
+    voice.DateGroupKey(date, now)
+}
+
+fn numberIn(value String) i32 { sinty.ParseInt(value) }
+
+fn groupTitle(key String) String {
+    if key == "today" return tr("Today")
+    if key == "yesterday" return tr("Yesterday")
+    if key == "week" return tr("Previous 7 Days")
+    const halves = texts.Split(key, 45)
+    if halves.Len() < 2 return ""
+    const month = gio.NewDateTimeLocal(numberIn(halves.At(0)), numberIn(halves.At(1)), 1, 0, 0, 0.0) else { return "" }
+    const now = gio.NewDateTimeNowLocal() else { return "" }
+    const shown = month.Format(if month.GetYear() == now.GetYear() { "%B" } else { "%B %Y" }) else { return "" }
+    shown
+}
+
+fn recordingOfRow(row sit.ListBoxRow) Option<voice.Recording> {
+    const key = sinty.WidgetKey(row)
+    var id = ""
+    ui.With(fn(state windowState) void capture(key, &id) {
+        discard state.rowIds.Visit(key, fn(found String) void capture(&id) { id = text.Copy(found) })
+    })
+    if id == "" return .None
+    voice.FindRecording(id)
+}
+
+fn updateHeader(row sit.ListBoxRow, before sit.ListBoxRow) void {
+    const recording = recordingOfRow(row) else { return }
+    const key = dateGroup(recording.Created)
+    var first = true
+    match recordingOfRow(before) {
+        Some(previous): {
+            first = false
+            if dateGroup(previous.Created) == key {
+                row.UnsetHeader()
+                return
+            }
+        }
+        None: {}
+    }
+    const label = sinty.NewSidebarSectionLabel(groupTitle(key))
+    label.SetMarginTop(if first { 0 } else { 10 })
+    label.SetMarginBottom(2)
+    label.SetMarginStart(8)
+    row.SetHeader(label)
+}
+
+fn makeRow(recording voice.Recording) RecordingRow {
+    const row = NewRecordingRow(recording)
+    AttachRecordingMenu(row.Row.AsWidget(), recording.Id, openRecordingMenu)
+    const key = sinty.WidgetKey(row.Row)
+    const id = text.Copy(recording.Id)
+    ui.Edit(fn(&state windowState) void capture(row, key, id) {
+        state.rows.Set(id, row)
+        state.rowIds.Set(key, text.Copy(id))
+    })
+    row
+}
+
+fn rowFor(id String) Option<RecordingRow> {
+    ui.With(fn(state windowState) Option<RecordingRow> capture(id) {
+        var found Option<RecordingRow> = .None
+        discard state.rows.Visit(id, fn(row RecordingRow) void capture(&found) { found = .Some(row) })
+        found
+    })
+}
+
+fn cardFor(id String) Option<RecordingCard> {
+    ui.With(fn(state windowState) Option<RecordingCard> capture(id) {
+        var found Option<RecordingCard> = .None
+        discard state.cards.Visit(id, fn(card RecordingCard) void capture(&found) { found = .Some(card) })
+        found
+    })
+}
+
+/// Follows the library: rows and cards come, go and change with their recordings.
+fn FollowLibrary() void {
+    voice.OnLibraryChange(fn(change voice.LibraryChange) void {
+        const w = parts() else { return }
+        match change {
+            Added(id): {
+                const recording = voice.FindRecording(id) else { return }
+                const row = makeRow(recording)
+                w.animator.Insert(row.Row, fn() void capture(w, row) {
+                    w.list.Prepend(row.Row)
+                    w.list.InvalidateHeaders()
+                })
+                fillRecent()
+            }
+            Removed(id): {
+                const row = rowFor(id) else { return }
+                const key = sinty.WidgetKey(row.Row)
+                w.animator.Remove(row.Row, fn() void capture(w, row) {
+                    w.list.Remove(row.Row)
+                    w.list.InvalidateHeaders()
+                    syncNoResults()
+                })
+                ui.Edit(fn(&state windowState) void capture(id, key) {
+                    discard state.rows.Remove(id)
+                    discard state.rowIds.Remove(key)
+                })
+                fillRecent()
+            }
+            Changed(id): {
+                const recording = voice.FindRecording(id) else { return }
+                match rowFor(id) {
+                    Some(row): {
+                        row.Sync(recording)
+                        row.Row.Changed()
+                        w.list.InvalidateHeaders()
+                    }
+                    None: {}
+                }
+                match cardFor(id) {
+                    Some(card): { card.Sync(recording) }
+                    None: {}
+                }
+            }
+        }
+    })
+}
+
+fn syncNoResults() void {
+    const w = parts() else { return }
+    const query = w.search.GetText()
+    const recordings = voice.Recordings()
+    var any = false
+    var at = 0
+    while at < recordings.Len() && !any {
+        const recording = col.At(recordings, at)
+        any = voice.SearchMatches(query, recording.Title, recording.Transcript)
+        at += 1
+    }
+    w.noResults.Root.SetVisible(!any && texts.Trim(query) != "")
+    w.list.SetVisible(any)
+}
+
+/// Goes to the search field of the sidebar.
+fn FocusSearch() void {
+    const w = parts() else { return }
+    if voice.RecordingCount() == 0 || !RecorderIdle() return
+    if w.stack.GetVisibleChildName() == "welcome" {
+        const newest = voice.RecordingAt(0) else { return }
+        ShowRecording(newest.Id)
+    }
+    discard w.search.GrabFocus()
+}
+
+fn openRecordingMenu(anchor sit.WidgetRef, x i32, y i32, recording String) void {
+    if !RecorderIdle() || jobRunning() return
+    const menu = sinty.NewContextMenu(anchor)
+    menu.PointAt(x, y)
+    const renamed = text.Copy(recording)
+    menu.AddItem(tr("Rename…"), "document-edit-symbolic", fn() void capture($renamed) { OpenRename(renamed) })
+    const shared = text.Copy(recording)
+    menu.AddItem(tr("Share…"), "singularity-share-symbolic", fn() void capture($shared) { ShareById(shared) })
+    if sinty.NotesAvailable() {
+        const noted = text.Copy(recording)
+        menu.AddItem(tr("Send to Notes…"), "document-send-symbolic", fn() void capture(anchor, $noted) {
+            const target = text.Copy(noted)
+            discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(anchor, $target) {
+                const picked = text.Copy(target)
+                sinty.PickNoteUnder(anchor, fn(note String) void capture($picked) { sendToNote(picked, note) }, fn() void {})
+                false
+            })
+        })
+    }
+    const shown = text.Copy(recording)
+    menu.AddItem(tr("Show in Files"), "folder-open-symbolic", fn() void capture($shown) { ShowInFiles(shown) })
+    menu.AddSeparator()
+    const doomed = text.Copy(recording)
+    menu.AddStyledItem(tr("Delete…"), "user-trash-symbolic", "destructive-action", fn() void capture($doomed) {
+        ConfirmDelete(doomed)
+    })
+    discard menu.Popover.OnClosed(fn() void capture(menu) {
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool capture(menu) {
+            if menu.Popover.IsAlive() { menu.Popover.Unparent() }
+            false
+        })
+    })
+    menu.Popup()
+}
+
+fn showStart() void {
+    const w = parts() else { return }
+    if !RecorderIdle() return
+    ClosePlayer()
+    setCurrent("")
+    w.trimWave.SetRange(.None)
+    w.list.UnselectAll()
+    showPage("welcome")
+}
+
+fn showPage(name String) void {
+    const w = parts() else { return }
+    const wanted = name == "detail" && voice.RecordingCount() > 0
+    const before = ui.Edit(fn(&state windowState) bool capture(wanted) { replace state.sidebarShown with wanted })
+    if before != wanted {
+        discard sit.AddIdle(sit.PriorityDefaultIdle(), fn() bool {
+            const open = parts() else { return false }
+            open.window.SetSidebarVisible(ui.With(fn(state windowState) bool { state.sidebarShown }))
+            false
+        })
+    }
+    if w.stack.GetVisibleChildName() != name {
+        w.stack.SetVisibleChildName(name)
+        match w.stack.GetVisibleChild() {
+            Some(child): { discard sinty.Reveal(child, .FadeSlide, 0) }
+            None: {}
+        }
+    }
+    sync()
+}
+
+fn sync() void {
+    const w = parts() else { return }
+    const page = w.stack.GetVisibleChildName()
+    const idle = RecorderIdle()
+    const chosen = currentId() != ""
+    const detail = page == "detail" && chosen
+    w.back.SetVisible(idle && detail)
+    w.record.SetVisible(idle && page != "trim")
+    w.input.SetVisible(idle && page != "trim")
+    w.trimBubble.SetVisible(detail)
+    w.export.SetVisible(detail)
+    w.share.SetVisible(detail)
+    w.remove.SetVisible(detail)
+    const has = chosen && idle && !jobRunning()
+    const names = ["export", "share", "rename", "trim", "delete", "play", "show-in-files", "add-moment"]
+    var at usize = 0
+    while at < len(names) {
+        w.window.EnableCommand(names[at], has)
+        at += 1
+    }
+    w.window.EnableCommand("transcribe", has && CanTranscribe() && !transcribing())
+    w.window.EnableCommand("search", idle && voice.RecordingCount() > 0)
+    w.window.EnableCommand("pause", !idle)
+    w.window.EnableCommand("finish", !idle)
+    w.window.EnableCommand("discard", !idle)
+    w.list.SetSensitive(idle)
+    const paused = Phase() == .Paused
+    w.pause.SetLabel(if paused { tr("Resume") } else { tr("Pause") })
+    if paused {
+        w.recDot.AddCssClass("paused")
+        w.recTime.AddCssClass("paused")
+        return
+    }
+    w.recDot.RemoveCssClass("paused")
+    w.recTime.RemoveCssClass("paused")
+}
+
+/// Tells whether a recording is running, and asks what to do with it when it is.
+fn BusyRecording() bool {
+    if RecorderIdle() return false
+    ConfirmDiscard()
+    true
+}
+
+fn StartRecording() void {
+    const w = parts() else { return }
+    if !RecorderIdle() return
+    PausePlayer()
+    const device = FindDevice(settings().GetString("input-device"))
+    const name = voice.NewRecordingName()
+    w.recWave.ResetLive()
+    w.recTime.SetLabel("0:00.0")
+    w.recDevice.SetLabel(device.Label)
+    match StartRecorder(device, gio.BuildFilename(voice.LibraryFolder(), name)) {
+        Ok: {}
+        Err(problem): {
+            ShowProblem(w.window, tr("Recording Could Not Start"), problem)
+            return
+        }
+    }
+    ui.Edit(fn(&state windowState) void capture(name) { state.pendingFile = text.Copy(name) })
+    w.list.UnselectAll()
+    showPage("recording")
+}
+
+/// Pauses the recording, or goes on with it.
+fn TogglePause() void {
+    const phase = Phase()
+    if phase == .Recording {
+        PauseRecorder()
+        return
+    }
+    if phase == .Paused { ResumeRecorder() }
+}
+
+fn ConfirmDiscard() void {
+    const w = parts() else { return }
+    if RecorderIdle() return
+    const dialog = sinty.NewConfirmDialog(w.window.Window, tr("Discard This Recording?"), "user-trash-symbolic",
+        tr("Discards the recording so far."), tr("Discard"), .Destructive)
+    dialog.SetSecondary(tr("Save"), .Suggested)
+    dialog.OnResponse(fn(answer sinty.ConfirmResponse) void {
+        match answer {
+            Primary: { CancelRecorder() }
+            Secondary: { StopRecorder() }
+            Cancel: {}
+        }
+    })
+    dialog.Present()
+}
+
+fn recorded(end RecordingEnd) void {
+    const w = parts() else { return }
+    const name = ui.Edit(fn(&state windowState) String { replace state.pendingFile with "" })
+    if !end.Ok {
+        if end.Problem != "" { ShowProblem(w.window, tr("Recording Stopped"), end.Problem) }
+        const id = currentId()
+        if id != "" {
+            ShowRecording(id)
+            return
+        }
+        showPage("welcome")
+        return
+    }
+    const peaks = RecordedPeaks()
+    const elapsed = RecordedTime()
+    const duration = if elapsed > 0 { elapsed } else { voice.SamplesToNs(i64.From(peaks.Len()), peaksPerSecond()) }
+    const title = voice.NextTitle(voice.RecordingTitles(), tr("Recording"))
+    const recording = voice.AddRecording(name, title, duration, peaks)
+    ShowRecording(recording.Id)
+    refine(recording)
+}
+
+fn readJob(recording voice.Recording, target String, chain String, $keep col.Vec<voice.Span>) TranscodeJob {
+    TranscodeJob {
+        Source = recording.File() Target = text.Copy(target) Chain = text.Copy(chain) Keep = $keep
+        Length = recording.Duration
+    }
+}
+
+fn refine(recording voice.Recording) void {
+    const id = text.Copy(recording.Id)
+    discard RunTranscode(readJob(recording, "", "", col.NewVec<voice.Span>()), fn(fraction f64) void { discard fraction },
+        fn(result TranscodeResult) void capture($id) {
+            if !result.Ok || result.Duration <= 0 return
+            voice.MeasureRecording(id, result.Duration, result.Peaks)
+            if currentId() == id { ShowRecording(id) }
+        })
+}
+
+fn addToast(toast sinty.Toast) void {
+    const w = parts() else { return }
+    w.window.AddToast(toast)
+}
+
+fn actionToast(title String, label String, $handler fn() void) sinty.Toast {
+    var pending Option<sinty.Action> = .Some(sinty.NewAction($handler))
+    const code = ui.Edit(fn(&state windowState) u64 capture(&pending) {
+        state.toastCode += 1
+        match replace pending with .None {
+            Some(found): { state.toastActions.Set(format.U64(state.toastCode), $found) }
+            None: {}
+        }
+        state.toastCode
+    })
+    sinty.NewActionToast(title, label, code)
+}
+
+fn runToastAction(code u64) void {
+    const key = format.U64(code)
+    const taken = ui.Edit(fn(&state windowState) Option<sinty.Action> capture(key) { state.toastActions.Remove(key) })
+    const handler = taken else { return }
+    handler.Call()
+}
+
+fn noteAdded(note Option<sinty.NoteRef>, problem String, what String) void {
+    match note {
+        Some(found): {
+            const id = text.Copy(found.Id)
+            addToast(actionToast(sinty.NoteAddedMessage(found, what), tr("Open Notes"), fn() void capture($id) {
+                sinty.CallCapabilityAndForget(sinty.ContractNotes(), "Show", sinty.VariantTuple1(sinty.VariantText(id)))
+            }))
+        }
+        None: { addToast(sinty.NewToast(problem)) }
+    }
+}
+
+/// Puts a link to the moment being played in a note.
+fn AddMoment() void {
+    const w = parts() else { return }
+    const recording = CurrentRecording() else { return }
+    if !sinty.NotesAvailable() return
+    const seconds = PlayerPosition() / voice.NsPerSecond()
+    sinty.PickNoteUnder(w.wave.Widget.Widget, fn(note String) void capture($recording, seconds) {
+        const rest = format.I64(seconds % 60)
+        const when = format.I64(seconds / 60) + ":" + (if seconds % 60 < 10 { "0" + rest } else { rest })
+        const link = "sinty-recorder://moment?id=" + gio.UriEscapeString(recording.Id, "", false) + "&t=" + format.I64(seconds)
+        const line = "[" + texts.Replace(recording.Title, "]", "") + ", " + when + "](" + link + ")\n"
+        sinty.AddToNote(note, recording.Title, line, fn(added Option<sinty.NoteRef>, problem String) void {
+            noteAdded(added, problem, tr("Moment"))
+        })
+    }, fn() void {})
+}
+
+/// Plays a recording from a moment a note links to.
+fn OpenMoment(id String, seconds i64) void {
+    const recording = voice.FindRecording(id) else {
+        addToast(sinty.NewToast(tr("Recording deleted")))
+        return
+    }
+    ShowRecording(recording.Id)
+    SeekPlayerWhenReady(seconds * voice.NsPerSecond())
+    PlayAudio()
+}
+
+fn ShowRecording(id String) void {
+    const w = parts() else { return }
+    const recording = voice.FindRecording(id) else { return }
+    if !RecorderIdle() return
+    const same = currentId() == recording.Id && PlayerOpen()
+    setCurrent(recording.Id)
+    w.title.SetLabel(recording.Title)
+    w.meta.SetLabel(recording.DateText() + ", " + voice.Timecode(recording.Duration, false))
+    w.wave.SetDuration(recording.Duration)
+    w.wave.SetPeaks(voice.PeaksOf(recording.Id))
+    w.length.SetLabel(voice.Timecode(recording.Duration, false))
+    if !same {
+        OpenAudio(recording.File(), recording.Duration)
+        SetPlayerSpeed(settings().GetDouble("playback-speed"))
+        w.wave.SetPosition(0)
+    }
+    w.speed.SetLabel(voice.SpeedLabel(PlayerSpeed()))
+    match w.window.Command("speed") {
+        Some(command): { command.SetState(gvariant.Double(PlayerSpeed())) }
+        None: {}
+    }
+    syncTranscript()
+    updatePosition()
+    match rowFor(recording.Id) {
+        Some(row): {
+            if !row.Row.GetChildVisible() { w.search.SetText("") }
+            if !row.Row.IsSelected() { w.list.SelectRow(row.Row) }
+        }
+        None: {}
+    }
+    showPage("detail")
+    syncPlay()
+}
+
+fn copyTranscript() void {
+    const w = parts() else { return }
+    const recording = CurrentRecording() else { return }
+    w.window.Window.GetClipboard().SetText(recording.Transcript)
+    addToast(sinty.NewToast(tr("Transcript copied")))
+}
+
+fn syncTranscript() void {
+    const w = parts() else { return }
+    const recording = CurrentRecording() else { return }
+    const written = recording.Transcript != ""
+    w.transcript.SetLabel(recording.Transcript)
+    w.transcriptRow.SetVisible(written)
+    w.copyTranscript.SetVisible(written)
+    w.transcribeRow.Row.SetVisible(!written)
+    const able = CanTranscribe()
+    const running = transcribing()
+    w.transcribeRow.SetSubtitle(transcribeHint(able, running))
+    w.transcribe.SetSensitive(able && !running)
+    w.transcribe.SetVisible(able)
+}
+
+fn transcribeHint(able bool, running bool) String {
+    if running return tr("Transcribing on this computer…")
+    if !able return tr("Transcription unavailable")
+    tr("Turn the speech into text on this computer")
+}
+
+fn syncPlay() void {
+    const w = parts() else { return }
+    const playing = PlayerPlaying()
+    w.play.SetIconName(if playing { "media-playback-pause-symbolic" } else { "media-playback-start-symbolic" })
+    w.play.SetTooltipText(if playing { tr("Pause") } else { tr("Play") })
+}
+
+fn TogglePlay() void {
+    if currentId() == "" || !RecorderIdle() return
+    TogglePlayer()
+}
+
+fn skip(seconds i64) void {
+    const w = parts() else { return }
+    const length = PlayerDuration()
+    var target = PlayerPosition() + seconds * voice.NsPerSecond()
+    if target > length { target = length }
+    if target < 0 { target = 0 }
+    SeekPlayer(target)
+    w.wave.SetPosition(target)
+    updatePosition()
+}
+
+fn changeSpeed(speed f64) void {
+    const w = parts() else { return }
+    match w.window.Command("speed") {
+        Some(command): { command.SetState(gvariant.Double(speed)) }
+        None: {}
+    }
+    SetPlayerSpeed(speed)
+    discard settings().SetDouble("playback-speed", speed)
+    w.speed.SetLabel(voice.SpeedLabel(speed))
+}
+
+fn setTicking(ticking bool) bool {
+    ui.Edit(fn(&state windowState) bool capture(ticking) { replace state.ticking with ticking })
+}
+
+fn startTicks() void {
+    const w = parts() else { return }
+    if setTicking(true) return
+    discard w.window.Window.AddTickCallback(fn(clock sit.FrameClock) bool {
+        discard clock
+        updatePosition()
+        if PlayerPlaying() return true
+        discard setTicking(false)
+        false
+    })
+}
+
+fn updatePosition() void {
+    const w = parts() else { return }
+    const position = PlayerPosition()
+    w.wave.SetPosition(position)
+    w.trimWave.SetPosition(if w.stack.GetVisibleChildName() == "trim" { position } else { 0 })
+    w.position.SetLabel(voice.Timecode(position, false))
+}
+
+fn OpenTrim() void {
+    const w = parts() else { return }
+    const recording = CurrentRecording() else { return }
+    if !RecorderIdle() return
+    PausePlayer()
+    w.trimWave.SetDuration(recording.Duration)
+    w.trimWave.SetPeaks(voice.PeaksOf(recording.Id))
+    w.trimWave.SetRange(.Some(voice.NewTrimRange(recording.Duration)))
+    setTrimMode(.Keep)
+    w.trimSwitch.SetActive("keep")
+    w.trimWave.SetTrimMode(.Keep)
+    w.trimProgress.SetVisible(false)
+    w.trimButtons.SetSensitive(true)
+    syncTrim()
+    showPage("trim")
+    discard w.trimWave.Widget.Widget.GrabFocus()
+}
+
+fn syncTrim() void {
+    const w = parts() else { return }
+    const range = w.trimWave.Range() else { return }
+    const mode = trimMode()
+    w.trimSpan.SetLabel(i18n.Fill2(tr("%s to %s"), voice.Timecode(range.Start, true), voice.Timecode(range.End, true)))
+    const tenth = voice.NsPerSecond() / 10
+    const shown = range.End / tenth * tenth - range.Start / tenth * tenth
+    const left = if voice.IsKeep(mode) { shown } else { range.Duration - shown }
+    const useful = range.ChangesAnything(mode)
+    w.trimResult.SetLabel(if useful {
+        i18n.Fill1(tr("New length: %s"), voice.Timecode(left, true))
+    } else {
+        tr("Select the part to keep or remove")
+    })
+    w.trimApply.SetSensitive(useful)
+    w.trimCopy.SetSensitive(useful)
+}
+
+fn playSelection() void {
+    const w = parts() else { return }
+    const range = w.trimWave.Range() else { return }
+    if PlayerPlaying() {
+        PausePlayer()
+        startTicks()
+        return
+    }
+    if voice.IsKeep(trimMode()) {
+        PlayRange(range.Start, range.End)
+        startTicks()
+        return
+    }
+    const around = 3 * voice.NsPerSecond()
+    const from = if range.Start > around { range.Start - around } else { 0 }
+    PlayRange(from, if range.End + around < range.Duration { range.End + around } else { range.Duration })
+    startTicks()
+}
+
+fn closeTrim() void {
+    const w = parts() else { return }
+    PausePlayer()
+    w.trimWave.SetRange(.None)
+    const id = currentId()
+    if id != "" {
+        ShowRecording(id)
+        return
+    }
+    showPage("welcome")
+}
+
+fn trimSelection(copy bool) void {
+    const w = parts() else { return }
+    const range = w.trimWave.Range() else { return }
+    TrimRecording(currentId(), range.Start, range.End, trimMode(), copy, fn() void {})
+}
+
+/// Cuts a recording, or makes a cut copy of it; the handler runs once it is over.
+fn TrimRecording(id String, start i64, end i64, mode voice.TrimMode, copy bool, $done fn() void) void {
+    const recording = voice.FindRecording(id) else {
+        done()
+        return
+    }
+    if jobRunning() || !RecorderIdle() {
+        done()
+        return
+    }
+    var cut = voice.NewTrimRange(recording.Duration)
+    discard cut.MoveEnd(end)
+    discard cut.MoveStart(start)
+    if !cut.ChangesAnything(mode) {
+        done()
+        return
+    }
+    ClosePlayer()
+    runTrim(recording, cut.Kept(mode), copy, $done)
+}
+
+fn beginJob($source concurrent.CancellationSource) void {
+    var pending Option<concurrent.CancellationSource> = .Some($source)
+    ui.Edit(fn(&state windowState) void capture(&pending) { state.job = replace pending with .None })
+}
+
+fn setWorking(working bool) void {
+    ui.Edit(fn(&state windowState) void capture(working) {
+        state.working = working
+        if !working { state.job = .None }
+    })
+}
+
+fn cancelJob() void {
+    ui.Edit(fn(&state windowState) void {
+        const held = replace state.job with .None else { return }
+        held.Cancel()
+        state.job = .Some($held)
+    })
+}
+
+fn runTrim(recording voice.Recording, $keep col.Vec<voice.Span>, copy bool, $done fn() void) void {
+    const w = parts() else { return }
+    setWorking(true)
+    sync()
+    w.trimProgress.SetVisible(w.stack.GetVisibleChildName() == "trim")
+    w.trimProgress.SetFraction(0.0)
+    w.trimButtons.SetSensitive(false)
+    const name = voice.NewRecordingName()
+    const target = gio.BuildFilename(voice.LibraryFolder(), name)
+    const id = text.Copy(recording.Id)
+    beginJob(RunTranscode(readJob(recording, target, RecordingFormat().Chain, $keep), fn(fraction f64) void capture(w) {
+        w.trimProgress.SetFraction(fraction)
+    }, fn(result TranscodeResult) void capture($id, $name, $target, copy, $done) {
+        setWorking(false)
+        finishTrim(id, name, target, copy, result)
+        done()
+    }))
+}
+
+fn finishTrim(id String, name String, target String, copy bool, result TranscodeResult) void {
+    const w = parts() else { return }
+    w.trimButtons.SetSensitive(true)
+    w.trimProgress.SetVisible(false)
+    const failure = tr("Can't Trim the Recording")
+    if result.Ok && result.Duration <= 0 {
+        discard gio.Unlink(target)
+        ShowProblem(w.window, failure, tr("This would remove the whole recording"))
+        ShowRecording(id)
+        return
+    }
+    if !result.Ok {
+        if result.Problem != "" { ShowProblem(w.window, failure, result.Problem) }
+        ShowRecording(id)
+        return
+    }
+    const recording = voice.FindRecording(id) else { return }
+    if copy {
+        const added = voice.AddRecording(name, i18n.Fill1(tr("%s (Trimmed)"), recording.Title), result.Duration, result.Peaks)
+        w.trimWave.SetRange(.None)
+        ShowRecording(added.Id)
+        addToast(sinty.NewToast(tr("Saved as a new recording")))
+        return
+    }
+    match voice.ReplaceAudio(id, target, result.Duration, result.Peaks) {
+        Ok: {}
+        Err(problem): {
+            discard gio.Unlink(target)
+            ShowProblem(w.window, failure, problem)
+        }
+    }
+    w.trimWave.SetRange(.None)
+    setCurrent("")
+    ShowRecording(id)
+    addToast(sinty.NewToast(tr("Recording trimmed")))
+}
+
+fn OpenExport() void {
+    const w = parts() else { return }
+    const recording = CurrentRecording() else { return }
+    if jobRunning() return
+    const formats = AvailableFormats()
+    if formats.Len() == 0 {
+        ShowProblem(w.window, tr("No Export Formats"), tr("No audio encoders are installed on this system."))
+        return
+    }
+    const dialog = sinty.NewConfirmDialog(w.window.Window, tr("Export Recording"), "audio-x-generic", "",
+        tr("Export…"), .Suggested)
+    dialog.Dialog.Window.SetDefaultSize(420, 0)
+    const group = sinty.NewPreferencesGroup(tr("File"))
+    var options = col.NewVec<sinty.AppSettingOption>()
+    formats.Each(fn(at i32, item ExportFormat) void capture(&options) {
+        discard at
+        options.Push(sinty.AppSettingOption { Id = text.Copy(item.Id) Label = text.Copy(item.Label) Subtitle = "" })
+    })
+    const saved = settings().GetString("export-format")
+    const first = text.Copy(col.At(formats, 0).Id)
+    const wanted = match FindFormat(saved) {
+        Some(_): saved
+        None: text.Copy(first)
+    }
+    const row = sinty.NewOptionsSelectionRow(tr("Format"), $options, wanted)
+    group.AddRow(row.Row())
+    dialog.CustomArea().Append(group.Root)
+    const id = text.Copy(recording.Id)
+    dialog.OnResponse(fn(answer sinty.ConfirmResponse) void capture(row, $id, $first) {
+        if answer != .Primary return
+        var chosen = row.CurrentValue()
+        match FindFormat(chosen) {
+            Some(_): {}
+            None: { chosen = text.Copy(first) }
+        }
+        discard settings().SetString("export-format", chosen)
+        chooseTarget(id, chosen)
+    })
+    dialog.Present()
+}
+
+/// The folder exports go to: Music, or the home folder.
+fn ExportFolder() String {
+    const music = gio.GetUserSpecialDir(.Music) else { return gio.HomeDirectory() }
+    if gio.FileTest(music, gio.FileTestIsDir()) return music
+    gio.HomeDirectory()
+}
+
+fn chooseTarget(id String, formatId String) void {
+    const w = parts() else { return }
+    const recording = voice.FindRecording(id) else { return }
+    const chosen = FindFormat(formatId) else { return }
+    const dialog = sit.NewFileDialog()
+    dialog.SetInitialName(texts.Replace(recording.Title, "/", "-") + "." + chosen.Extension)
+    dialog.SetInitialFolder(ExportFolder())
+    const filter = sit.NewFileFilter()
+    filter.SetName(chosen.Label)
+    filter.AddMimeType(chosen.Mime)
+    dialog.SetFilters([filter])
+    const source = text.Copy(id)
+    const encoding = text.Copy(formatId)
+    dialog.SaveAsync(.Some(w.window.Window), .None, fn(asked sit.FileDialog, $result sit.FileDialogResult) void capture($source, $encoding) {
+        match asked.SaveFinish($result) {
+            Ok(path): { ExportRecording(source, encoding, path, fn() void {}) }
+            Err(problem): {
+                match problem {
+                    Dismissed: {}
+                    _: {
+                        const open = parts() else { return }
+                        ShowProblem(open.window, tr("Can't Export the Recording"), sit.DialogErrorMessage(problem))
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Writes a recording to a file in a format; the handler runs once it is over.
+fn ExportRecording(id String, formatId String, path String, $done fn() void) void {
+    const recording = voice.FindRecording(id) else {
+        done()
+        return
+    }
+    const chosen = FindFormat(formatId) else {
+        done()
+        return
+    }
+    if jobRunning() {
+        done()
+        return
+    }
+    const w = parts() else { return }
+    setWorking(true)
+    sync()
+    var toast = actionToast(i18n.Fill1(tr("Exporting %s…"), recording.Title), tr("Cancel"), fn() void { cancelJob() })
+    toast.Seconds = 0
+    const cancelCode = toast.ActionCode
+    w.window.AddToast(toast)
+    const target = text.Copy(path)
+    beginJob(RunTranscode(readJob(recording, path, chosen.Chain, col.NewVec<voice.Span>()), fn(fraction f64) void { discard fraction },
+        fn(result TranscodeResult) void capture($target, cancelCode, $done) {
+            setWorking(false)
+            finishExport(target, cancelCode, result)
+            done()
+        }))
+}
+
+fn finishExport(path String, cancelCode u64, result TranscodeResult) void {
+    const w = parts() else { return }
+    const key = format.U64(cancelCode)
+    const pending = ui.Edit(fn(&state windowState) Option<sinty.Action> capture(key) { state.toastActions.Remove(key) })
+    match pending {
+        Some(_): { w.window.DismissToast() }
+        None: {}
+    }
+    sync()
+    if result.Ok {
+        const shown = text.Copy(path)
+        w.window.AddToast(actionToast(i18n.Fill1(tr("Exported %s"), gio.PathBasename(path)), tr("Show in Files"),
+            fn() void capture($shown) {
+                const open = parts() else { return }
+                RevealFile(open.window, shown)
+            }))
+        return
+    }
+    if result.Problem != "" { ShowProblem(w.window, tr("Can't Export the Recording"), result.Problem) }
+}
+
+fn extensionOf(name String) String {
+    const pieces = texts.Split(name, 46)
+    if pieces.Len() < 2 return "ogg"
+    text.Copy(pieces.At(pieces.Len() - 1))
+}
+
+fn sendToNote(id String, note String) void {
+    const recording = voice.FindRecording(id) else { return }
+    var block = "[" + i18n.Fill1(tr("Audio recording, %s"), texts.Replace(recording.Title, "]", "")) + "]({link})\n"
+    const transcript = texts.Trim(recording.Transcript)
+    if transcript != "" { block = block + "\n" + transcript + "\n" }
+    sinty.AddFileToNote(note, recording.Title, recording.File(),
+        sinty.NoteAttachmentName("recording", extensionOf(recording.FileName)), block,
+        fn(added Option<sinty.NoteRef>, problem String) void { noteAdded(added, problem, tr("Recording")) })
+}
+
+fn ShareById(id String) void {
+    const w = parts() else { return }
+    const recording = voice.FindRecording(id) else { return }
+    ShareRecording(w.window, recording)
+}
+
+fn ShowInFiles(id String) void {
+    const w = parts() else { return }
+    const recording = voice.FindRecording(id) else { return }
+    RevealFile(w.window, recording.File())
+}
+
+/// Renames a recording and the title shown for it.
+fn Rename(id String, title String) void {
+    voice.RenameRecording(id, title)
+    const w = parts() else { return }
+    if currentId() != id return
+    const recording = voice.FindRecording(id) else { return }
+    w.title.SetLabel(recording.Title)
+}
+
+fn OpenRename(id String) void {
+    const w = parts() else { return }
+    const recording = voice.FindRecording(id) else { return }
+    const dialog = sinty.NewConfirmDialog(w.window.Window, tr("Rename Recording"), "audio-x-generic", "",
+        tr("Rename"), .Suggested)
+    dialog.Dialog.Window.SetDefaultSize(420, 0)
+    const group = sinty.NewPreferencesGroup("")
+    const entry = sinty.NewEntryRow(tr("Name"), recording.Title)
+    group.AddRow(entry.Row)
+    dialog.CustomArea().Append(group.Root)
+    const answered = text.Copy(id)
+    dialog.OnResponse(fn(answer sinty.ConfirmResponse) void capture(entry, $answered) {
+        if answer == .Primary { Rename(answered, entry.Text()) }
+    })
+    const entered = text.Copy(id)
+    entry.OnEntryActivated(fn() void capture(entry, dialog, $entered) {
+        Rename(entered, entry.Text())
+        dialog.CloseDialog()
+    })
+    dialog.Present()
+    discard entry.GrabFocus()
+}
+
+/// Deletes a recording and shows the one that takes its place.
+fn DeleteRecording(id String) void {
+    if currentId() != id {
+        voice.RemoveRecording(id)
+        return
+    }
+    const index = voice.RecordingIndex(id)
+    ClosePlayer()
+    setCurrent("")
+    voice.RemoveRecording(id)
+    const count = voice.RecordingCount()
+    const next = voice.RecordingAt(if index < count { index } else { count - 1 }) else {
+        showPage("welcome")
+        return
+    }
+    ShowRecording(next.Id)
+}
+
+fn ConfirmDelete(id String) void {
+    const w = parts() else { return }
+    const recording = voice.FindRecording(id) else { return }
+    const dialog = sinty.NewConfirmDialog(w.window.Window, i18n.Fill1(tr("Delete “%s”?"), recording.Title),
+        "user-trash-symbolic", tr("Moves the recording to the trash."), tr("Delete"), .Destructive)
+    const doomed = text.Copy(id)
+    dialog.OnResponse(fn(answer sinty.ConfirmResponse) void capture($doomed) {
+        if answer == .Primary { DeleteRecording(doomed) }
+    })
+    dialog.Present()
+}
+
+fn relocateTranscriber() void {
+    var found = LocateTranscriber(sessionBus())
+    ui.Edit(fn(&state windowState) void capture(&found) { state.transcriber = replace found with .None })
+    sync()
+    if currentId() != "" { syncTranscript() }
+}
+
+fn setTranscribing(running bool) void {
+    ui.Edit(fn(&state windowState) void capture(running) { state.transcribing = running })
+}
+
+/// Turns the speech of the recording shown into text; the handler runs once it is over.
+fn TranscribeCurrent($done fn() void) void {
+    const chosen = ui.With(fn(state windowState) Option<Transcriber> {
+        match state.transcriber {
+            Some(found): .Some(CopyTranscriber(found))
+            None: .None
+        }
+    })
+    const recording = CurrentRecording() else {
+        done()
+        return
+    }
+    const backend = chosen else {
+        done()
+        return
+    }
+    if transcribing() {
+        done()
+        return
+    }
+    setTranscribing(true)
+    sync()
+    syncTranscript()
+    const folder = gio.BuildFilename(gio.XdgUserCacheDir(), "dev.sinty.voice")
+    discard gio.MkdirWithParents(folder, 448)
+    const wav = gio.BuildFilename(folder, "speech-" + recording.Id + ".wav")
+    const id = text.Copy(recording.Id)
+    const job = readJob(recording, wav, SpeechFormat().Chain, col.NewVec<voice.Span>())
+    discard RunTranscode($job, fn(fraction f64) void { discard fraction },
+        fn(result TranscodeResult) void capture($id, $wav, $backend, $done) {
+            const target = text.Copy(id)
+            const sound = text.Copy(wav)
+            if !result.Ok {
+                finishTranscript(target, sound, .Err(if result.Problem != "" {
+                    text.Copy(result.Problem)
+                } else {
+                    tr("Can't read the recording")
+                }))
+                done()
+                return
+            }
+            Transcribe(backend, sessionBus(), sound, settings().GetString("transcription-language"),
+                fn(spoken Result<String, String>) void capture(target, sound, done) {
+                    finishTranscript(target, sound, spoken)
+                    done()
+                })
+        })
+}
+
+fn finishTranscript(id String, wav String, spoken Result<String, String>) void {
+    var problem = ""
+    match spoken {
+        Ok(words): { voice.SetTranscript(id, if words != "" { words } else { tr("No speech was recognized.") }) }
+        Err(message): { problem = text.Copy(message) }
+    }
+    discard gio.Unlink(wav)
+    setTranscribing(false)
+    sync()
+    if currentId() == id { syncTranscript() }
+    const w = parts() else { return }
+    if problem != "" { ShowProblem(w.window, tr("Can't Transcribe the Recording"), problem) }
+}
+
+fn addCommands(window sinty.AppWindow) void {
+    window.AddCommand("close", fn() void capture(window) { window.Window.Close() })
+    window.AddCommand("export", fn() void { OpenExport() })
+    window.AddCommand("share", fn() void { ShareById(currentId()) })
+    window.AddCommand("rename", fn() void { OpenRename(currentId()) })
+    window.AddCommand("trim", fn() void { OpenTrim() })
+    window.AddCommand("transcribe", fn() void { TranscribeCurrent(fn() void {}) })
+    window.AddCommand("delete", fn() void { ConfirmDelete(currentId()) })
+    window.AddCommand("show-in-files", fn() void { ShowInFiles(currentId()) })
+    window.AddCommand("add-moment", fn() void { AddMoment() })
+    window.AddCommand("search", fn() void { FocusSearch() })
+    window.AddCommand("play", fn() void { TogglePlay() })
+    window.AddCommand("pause", fn() void { TogglePause() })
+    window.AddCommand("finish", fn() void { StopRecorder() })
+    window.AddCommand("discard", fn() void { ConfirmDiscard() })
+    const speed = sit.NewSimpleActionStateful("speed", .Some("d"), gvariant.Double(1.0))
+    discard speed.OnActivate(fn(parameter Option<gvariant.Variant>) void {
+        match parameter {
+            Some(value): { changeSpeed(value.Double()) }
+            None: {}
+        }
+    })
+    const group = window.ApplicationWindow() else { return }
+    group.AddAction(speed)
+}
+
+/// Opens the window of the application, or gives back the one that is open.
+fn OpenVoiceWindow(host sinty.AppHost) sinty.AppWindow {
+    match VoiceWindow() {
+        Some(open): { return open }
+        None: {}
+    }
+    const window = host.NewWindow(tr("Recorder"), 980, 640)
+    const sidebar = sinty.NewAppSidebar(250)
+    const search = sinty.NewSearchEntry(tr("Search Recordings"))
+    search.Root.SetMarginBottom(6)
+    sidebar.Content.Append(search.Root)
+    const list = sit.NewListBox()
+    list.AddCssClass("navigation-sidebar")
+    list.SetSelectionMode(.Single)
+    sidebar.Content.Append(list)
+    const noResults = sinty.NewStatusPage("system-search", tr("No Results"), tr("Search names or transcript words."))
+    noResults.SetCompact(true)
+    noResults.Root.SetVisible(false)
+    sidebar.Content.Append(noResults.Root)
+    window.SetSidebar(sidebar.Root)
+    window.SetSidebarVisible(false)
+
+    const recent = buildRecent()
+    const welcome = buildWelcome(recent)
+    const recording = buildRecording()
+    const detail = buildDetail()
+    const trim = buildTrim()
+    const stack = sit.NewStack()
+    stack.SetTransitionType(.None)
+    discard stack.AddNamed(sinty.NewMotionBin(welcome.Root).Widget, "welcome")
+    discard stack.AddNamed(sinty.NewMotionBin(recording.root).Widget, "recording")
+    discard stack.AddNamed(sinty.NewMotionBin(detail.root).Widget, "detail")
+    discard stack.AddNamed(sinty.NewMotionBin(trim.root).Widget, "trim")
+    window.SetContent(stack)
+
+    const back = window.AddBubbleIcon("go-previous-symbolic", tr("Close Recording"), fn() void { showStart() })
+    const record = window.AddBubbleSuggested(tr("Record"), host.Emitter(), RecordCode())
+    const devicePopover = sit.NewPopover()
+    const picker = NewDevicePicker(fn() void capture(devicePopover) { devicePopover.Popdown() })
+    devicePopover.SetChild(picker.Root)
+    const input = window.AddBubbleMenu("audio-input-microphone-symbolic", tr("Microphone"), devicePopover)
+    const trimBubble = window.AddBubbleIcon("edit-cut-symbolic", tr("Trim"), fn() void { OpenTrim() })
+    const export = window.AddBubbleIcon("document-save-as-symbolic", tr("Export"), fn() void { OpenExport() })
+    const share = window.AddBubbleIcon("singularity-share-symbolic", tr("Share"), fn() void { ShareById(currentId()) })
+    const remove = window.AddBubbleIcon("user-trash-symbolic", tr("Delete"), fn() void { ConfirmDelete(currentId()) })
+
+    const made = windowParts {
+        window = window list = list search = search.Entry noResults = noResults welcome = welcome
+        recentList = recent.list recentEmpty = recent.empty animator = sinty.NewListAnimator(list) stack = stack
+        recTime = recording.time recDevice = recording.device recDot = recording.dot recWave = recording.wave
+        pause = recording.pause title = detail.title meta = detail.meta wave = detail.wave position = detail.position
+        length = detail.length play = detail.play speed = detail.speed transcript = detail.transcript
+        transcriptRow = detail.transcriptRow transcribeRow = detail.transcribeRow transcribe = detail.transcribe
+        copyTranscript = detail.copy trimWave = trim.wave trimSpan = trim.span trimResult = trim.result
+        trimSwitch = trim.choice trimButtons = trim.buttons trimPlay = trim.play trimCopy = trim.copy
+        trimApply = trim.apply trimProgress = trim.progress back = back record = record input = input
+        trimBubble = trimBubble export = export share = share remove = remove
+    }
+    ui.Edit(fn(&state windowState) void capture(host, made) {
+        state.host = .Some(host)
+        state.parts = .Some(made)
+        state.current = ""
+        state.pendingFile = ""
+        state.ticking = false
+        state.sidebarShown = false
+    })
+    addCommands(window)
+    window.OnToastAction(fn(code u64) void { runToastAction(code) })
+    fillList(made)
+    followSources(made)
+    showPage("welcome")
+    window
+}
+
+fn fillList(w windowParts) void {
+    const recordings = voice.Recordings()
+    var at = 0
+    while at < recordings.Len() {
+        w.list.Append(makeRow(col.At(recordings, at)).Row)
+        at += 1
+    }
+    w.list.SetFilterFunc(fn(row sit.ListBoxRow) bool capture(w) {
+        const recording = recordingOfRow(row) else { return true }
+        voice.SearchMatches(w.search.GetText(), recording.Title, recording.Transcript)
+    })
+    w.list.SetHeaderFunc(fn(row sit.ListBoxRow, before sit.ListBoxRow) void { updateHeader(row, before) })
+    discard w.list.OnRowSelected(fn(row sit.ListBoxRow) void {
+        const recording = recordingOfRow(row) else { return }
+        if recording.Id != currentId() { ShowRecording(recording.Id) }
+    })
+    discard w.search.OnSearchChanged(fn() void capture(w) {
+        w.list.InvalidateFilter()
+        w.list.InvalidateHeaders()
+        syncNoResults()
+    })
+    fillRecent()
+}
+
+fn followSources(w windowParts) void {
+    WatchRecorder(fn(value f64) void capture(w) {
+        w.recWave.PushLive(value)
+        w.recTime.SetLabel(voice.Timecode(RecordedTime(), true))
+    }, fn() void { sync() }, fn(end RecordingEnd) void { recorded(end) })
+    OpenPlayer(fn() void capture(w) {
+        syncPlay()
+        const playing = PlayerPlaying()
+        w.trimPlay.SetLabel(if playing { tr("Stop") } else { tr("Play Selection") })
+        if playing { startTicks() }
+    }, fn() void {
+        syncPlay()
+        updatePosition()
+    })
+    w.wave.OnSeek(fn(position i64) void capture(w) {
+        SeekPlayer(position)
+        w.wave.SetPosition(position)
+        updatePosition()
+    })
+    w.trimWave.OnRangeChanged(fn() void { syncTrim() })
+    var watch u32 = 0
+    match sessionBus() {
+        Some(bus): {
+            watch = bus.WatchName(DictationName(), fn(present bool) void {
+                discard present
+                relocateTranscriber()
+            })
+        }
+        None: {}
+    }
+    relocateTranscriber()
+    discard w.window.Window.OnDestroy(fn() void capture(watch) {
+        match sessionBus() {
+            Some(bus): { if watch != 0 { bus.Unsubscribe(watch) } }
+            None: {}
+        }
+        forgetWindow()
+    })
+}
+
+fn forgetWindow() void {
+    ReleasePlayer()
+    ui.Edit(fn(&state windowState) void {
+        state.parts = .None
+        state.welcomeDevices = .None
+        state.rows.Clear()
+        state.rowIds.Clear()
+        state.cards.Clear()
+        state.toastActions.Clear()
+        state.current = ""
+    })
+}
+
+fn cannotMove(message String) Result<void, sinty.MigrationError> {
+    .Err(sinty.MigrationError { Failure = .Unsupported Message = message })
+}
+
+/// Tells whether the window can move to another device now.
+fn PrepareWindowMove() Result<void, sinty.MigrationError> {
+    if !RecorderIdle() return cannotMove(tr("Finish the recording before moving Recorder"))
+    if jobRunning() return cannotMove(tr("Wait for the export or trim to finish before moving Recorder"))
+    if transcribing() return cannotMove(tr("Wait for the transcript before moving Recorder"))
+    .Ok
+}
+
+/// Packs what the window shows for a move to another device.
+fn SaveWindowState() sinty.Variant {
+    var data = sinty.NewVariantBuilder("a{sv}")
+    const w = parts() else { return data.End() }
+    data.AddEntry("page", sinty.VariantText(w.stack.GetVisibleChildName()))
+    match CurrentRecording() {
+        Some(recording): {
+            data.AddEntry("recording", voice.DescribeRecording(recording))
+            data.AddEntry("position", sinty.VariantInt64(w.wave.Position()))
+            data.AddEntry("playing", sinty.VariantBool(PlayerPlaying()))
+        }
+        None: {}
+    }
+    match w.trimWave.Range() {
+        Some(range): {
+            var trim = sinty.NewVariantBuilder("(xxbx)")
+            trim.Add(sinty.VariantInt64(range.Start))
+            trim.Add(sinty.VariantInt64(range.End))
+            trim.Add(sinty.VariantBool(!voice.IsKeep(trimMode())))
+            trim.Add(sinty.VariantInt64(w.trimWave.Position()))
+            data.AddEntry("trim", trim.End())
+        }
+        None: {}
+    }
+    data.End()
+}
+
+fn WindowFiles() texts.List {
+    var files = texts.NewList()
+    const recording = CurrentRecording() else { return files }
+    files.Append(sinty.MigrationPortablePath(recording.File()))
+    files
+}
+
+/// Brings the window back to what another device was showing.
+fn RestoreWindowState(data sinty.Variant) void {
+    const w = parts() else { return }
+    const saved = data.Lookup("recording") else { return }
+    if !saved.Is("(sssxxss)") return
+    const recording = voice.FindRecording(saved.At(0).Text()) else { return }
+    ShowRecording(recording.Id)
+    const position = match data.Lookup("position") {
+        Some(found): found.Int64()
+        None: 0
+    }
+    if position > 0 {
+        SeekPlayerWhenReady(position)
+        w.wave.SetPosition(position)
+        w.position.SetLabel(voice.Timecode(position, false))
+    }
+    if data.LookupText("page", "detail") == "trim" {
+        match data.Lookup("trim") {
+            Some(trim): {
+                if trim.Is("(xxbx)") {
+                    restoreTrim(w, trim)
+                    return
+                }
+            }
+            None: {}
+        }
+    }
+    if data.LookupBool("playing", false) { PlayAudio() }
+}
+
+fn restoreTrim(w windowParts, trim sinty.Variant) void {
+    OpenTrim()
+    const start = trim.At(0).Int64()
+    const end = trim.At(1).Int64()
+    const mode voice.TrimMode = if trim.At(2).Bool() { .Remove } else { .Keep }
+    w.trimWave.EditRange(fn(&range voice.TrimRange) void capture(start, end) {
+        discard range.MoveEnd(end)
+        discard range.MoveStart(start)
+    })
+    setTrimMode(mode)
+    w.trimSwitch.SetActive(if voice.IsKeep(mode) { "keep" } else { "remove" })
+    w.trimWave.SetTrimMode(mode)
+    w.trimWave.SetPosition(trim.At(3).Int64())
+    syncTrim()
+}
+
+/// Shows a recording and plays it, from a position when it is not negative.
+fn PlayFrom(id String, at i64) void {
+    const w = parts() else { return }
+    ShowRecording(id)
+    if at >= 0 {
+        SeekPlayer(at)
+        w.wave.SetPosition(at)
+        updatePosition()
+    }
+    if !PlayerPlaying() { PlayAudio() }
+    syncPlay()
+}
+
+fn PauseFrom() void {
+    PausePlayer()
+    syncPlay()
+}

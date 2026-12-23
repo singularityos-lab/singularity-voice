@@ -1,0 +1,430 @@
+package voice
+
+import sinty
+import sinty.collections as col
+import sinty.json as json
+import sit.gio as gio
+import std.bytes
+import std.format
+import std.json as tree
+import std.text
+import texts
+
+/// A saved recording. Its loudness values are read with PeaksOf.
+struct Recording implements col.Cloner<Recording> {
+    Id String
+    FileName String
+    Title String
+    Created i64
+    Duration i64
+    Transcript String
+
+    fn Clone(self) Recording {
+        Recording {
+            Id = text.Copy(self.Id) FileName = text.Copy(self.FileName) Title = text.Copy(self.Title)
+            Created = self.Created Duration = self.Duration Transcript = text.Copy(self.Transcript)
+        }
+    }
+
+    /// The path of the audio file.
+    fn File(self) String { gio.BuildFilename(LibraryFolder(), self.FileName) }
+
+    fn DateText(self) String {
+        const date = gio.NewDateTimeFromUnixLocal(self.Created) else { return "" }
+        const now = gio.NewDateTimeNowLocal() else { return "" }
+        if date.GetYear() != now.GetYear() return texts.Trim(formatted(date, tr("%-d %B %Y")))
+        if date.GetDayOfYear() == now.GetDayOfYear() return formatted(date, tr("Today at %H:%M"))
+        texts.Trim(formatted(date, tr("%-d %B at %H:%M")))
+    }
+
+    fn ShortDateText(self) String {
+        const date = gio.NewDateTimeFromUnixLocal(self.Created) else { return "" }
+        const now = gio.NewDateTimeNowLocal() else { return "" }
+        const group = DateGroupKey(date, now)
+        if group == "today" || group == "yesterday" return formatted(date, tr("%H:%M"))
+        if group == "week" return formatted(date, tr("%A at %H:%M"))
+        texts.Trim(formatted(date, tr("%-d %B at %H:%M")))
+    }
+}
+
+fn formatted(date gio.DateTime, pattern String) String {
+    const shown = date.Format(pattern) else { return "" }
+    shown
+}
+
+/// Says what happened to the recording with an id.
+enum LibraryChange {
+    Added(String)
+    Removed(String)
+    Changed(String)
+}
+
+struct shelf {
+    items col.Vec<Recording>
+    peaks col.Map<col.Vec<f64>>
+}
+
+struct libraryState {
+    folder String
+    index String
+    shelf shelf
+    listeners col.Vec<sinty.Callback<LibraryChange>>
+}
+
+@threadlocal
+var library libraryState = libraryState {
+    folder = "" index = "" shelf = emptyShelf() listeners = col.NewVec<sinty.Callback<LibraryChange>>()
+}
+
+fn emptyShelf() shelf { shelf { items = col.NewVec<Recording>() peaks = col.NewMap<col.Vec<f64>>() } }
+
+/// Gives the folder an application keeps its recordings under.
+fn DefaultLibraryRoot() String { gio.BuildFilename(gio.XdgUserDataDir(), "dev.sinty.voice") }
+
+/// Loads the recordings kept under a folder and makes them the current library.
+fn OpenLibrary(root String) void {
+    const folder = gio.BuildFilename(root, "recordings")
+    const index = gio.BuildFilename(root, "recordings.json")
+    discard gio.MkdirWithParents(folder, 448)
+    var pending Option<shelf> = .Some(readShelf(folder, index))
+    library.Edit(fn(&state libraryState) void capture(folder, index, &pending) {
+        state.folder = text.Copy(folder)
+        state.index = text.Copy(index)
+        const loaded = replace pending with .None else { return }
+        state.shelf = $loaded
+    })
+}
+
+/// Reads the title a recording has on disk under a folder.
+fn SavedTitle(root String, id String) Option<String> {
+    const loaded = readShelf(gio.BuildFilename(root, "recordings"), gio.BuildFilename(root, "recordings.json"))
+    var at = 0
+    while at < loaded.items.Len() {
+        const item = col.At(loaded.items, at)
+        if item.Id == id return .Some(text.Copy(item.Title))
+        at += 1
+    }
+    .None
+}
+
+fn readShelf(folder String, index String) shelf {
+    var loaded = emptyShelf()
+    const data = gio.FileGetContents(index) else problem {
+        if gio.FileTest(index, gio.FileTestExists()) { warn("cannot read the recordings list: " + problem.Message) }
+        return loaded
+    }
+    const source = data.Text() else { return loaded }
+    const parsed = tree.Parse(source) else problem {
+        warn("cannot read the recordings list: " + json.ErrorText(source, problem))
+        return loaded
+    }
+    var entries = match parsed {
+        Array(found): found
+        _: { return loaded }
+    }
+    while true {
+        const entry = entries.PopFront() else { break }
+        match entry {
+            Object(found): { readRecording(&loaded, folder, $found) }
+            _: {}
+        }
+    }
+    loaded.items.Sort(fn(left Recording, right Recording) i32 {
+        if left.Created > right.Created return -1
+        if left.Created < right.Created return 1
+        0
+    })
+    loaded
+}
+
+fn readRecording(&loaded shelf, folder String, $object own tree.Object) void {
+    var fields = json.MembersOf($object)
+    if !fields.Has("id") || !fields.Has("file") return
+    const file = takeText(&fields, "file", "")
+    const recording = Recording {
+        Id = takeText(&fields, "id", "")
+        FileName = text.Copy(file)
+        Title = takeText(&fields, "title", tr("Recording"))
+        Created = takeWhole(&fields, "created")
+        Duration = takeWhole(&fields, "duration")
+        Transcript = takeText(&fields, "transcript", "")
+    }
+    if !gio.FileTest(gio.BuildFilename(folder, file), gio.FileTestExists()) return
+    loaded.peaks.Set(recording.Id, DecodePeaks(takeText(&fields, "peaks", "")))
+    loaded.items.Push($recording)
+}
+
+fn takeText(&fields json.Members, key String, fallback String) String {
+    const value = fields.Take(key) else { return text.Copy(fallback) }
+    const found = json.TextOf(value) else { return text.Copy(fallback) }
+    found
+}
+
+fn takeWhole(&fields json.Members, key String) i64 {
+    const value = fields.Take(key) else { return 0 }
+    json.IntOf(value)
+}
+
+fn warn(message String) void { gio.Warning("singularity-voice", "Recorder: " + message) }
+
+/// Writes the list of recordings.
+fn SaveLibrary() void {
+    var writer = json.NewWriter(false)
+    writer.BeginArray()
+    library.With(fn(state libraryState) void capture(&writer) {
+        state.shelf.items.Each(fn(at i32, item Recording) void capture(&writer, state) {
+            discard at
+            writer.BeginObject()
+            writer.SetMemberName("id")
+            writer.AddStringValue(item.Id)
+            writer.SetMemberName("file")
+            writer.AddStringValue(item.FileName)
+            writer.SetMemberName("title")
+            writer.AddStringValue(item.Title)
+            writer.SetMemberName("created")
+            writer.AddIntValue(item.Created)
+            writer.SetMemberName("duration")
+            writer.AddIntValue(item.Duration)
+            writer.SetMemberName("peaks")
+            writer.AddStringValue(encodedPeaks(state.shelf, item.Id))
+            if item.Transcript != "" {
+                writer.SetMemberName("transcript")
+                writer.AddStringValue(item.Transcript)
+            }
+            writer.EndObject()
+        })
+    })
+    writer.EndArray()
+    const index = library.With(fn(state libraryState) String { text.Copy(state.index) })
+    match gio.FileSetContents(index, bytes.FromText(writer.Text())) {
+        Ok: {}
+        Err(problem): { warn("cannot save the recordings list: " + problem.Message) }
+    }
+}
+
+fn encodedPeaks(kept shelf, id String) String {
+    var encoded = ""
+    discard kept.peaks.Visit(id, fn(peaks col.Vec<f64>) void capture(&encoded) { encoded = EncodePeaks(peaks) })
+    encoded
+}
+
+fn LibraryFolder() String { library.With(fn(state libraryState) String { text.Copy(state.folder) }) }
+
+fn RecordingCount() i32 { library.With(fn(state libraryState) i32 { state.shelf.items.Len() }) }
+
+/// Lists the recordings, newest first.
+fn Recordings() col.Vec<Recording> {
+    library.With(fn(state libraryState) col.Vec<Recording> { col.CloneVec(state.shelf.items) })
+}
+
+/// Gives the place of a recording in the list, or -1.
+fn RecordingIndex(id String) i32 {
+    library.With(fn(state libraryState) i32 capture(id) { indexIn(state.shelf.items, id) })
+}
+
+fn indexIn(items col.Vec<Recording>, id String) i32 {
+    var found = -1
+    items.Each(fn(at i32, item Recording) void capture(&found, id) {
+        if found < 0 && text.Equal(item.Id, id) { found = at }
+    })
+    found
+}
+
+fn RecordingAt(index i32) Option<Recording> {
+    library.With(fn(state libraryState) Option<Recording> capture(index) {
+        if index < 0 || index >= state.shelf.items.Len() return .None
+        .Some(col.At(state.shelf.items, index))
+    })
+}
+
+fn FindRecording(id String) Option<Recording> { RecordingAt(RecordingIndex(id)) }
+
+fn PeaksOf(id String) col.Vec<f64> {
+    var found = col.NewVec<f64>()
+    library.With(fn(state libraryState) void capture(id, &found) {
+        discard state.shelf.peaks.Visit(id, fn(peaks col.Vec<f64>) void capture(&found) { found = CopyPeaks(peaks) })
+    })
+    found
+}
+
+fn RecordingTitles() texts.List {
+    library.With(fn(state libraryState) texts.List {
+        var titles = texts.NewList()
+        state.shelf.items.Each(fn(at i32, item Recording) void capture(&titles) {
+            discard at
+            titles.Append(text.Copy(item.Title))
+        })
+        titles
+    })
+}
+
+/// Calls a handler after every change of the library.
+fn OnLibraryChange($handler fn(LibraryChange) void) void {
+    var pending Option<sinty.Callback<LibraryChange>> = .Some(sinty.NewCallback<LibraryChange>($handler))
+    library.Edit(fn(&state libraryState) void capture(&pending) {
+        const callback = replace pending with .None else { return }
+        state.listeners.Push($callback)
+    })
+}
+
+fn announce(change LibraryChange) void {
+    const handlers = library.With(fn(state libraryState) col.Vec<sinty.Callback<LibraryChange>> {
+        var copies = col.NewVec<sinty.Callback<LibraryChange>>()
+        state.listeners.Each(fn(at i32, item sinty.Callback<LibraryChange>) void capture(&copies) {
+            discard at
+            copies.Push(item.Clone())
+        })
+        copies
+    })
+    handlers.Each(fn(at i32, item sinty.Callback<LibraryChange>) void capture(change) {
+        discard at
+        item.Call(change)
+    })
+}
+
+/// Gives a free file name for a new recording.
+fn NewRecordingName() String {
+    const now = gio.NewDateTimeNowLocal() else { return gio.UuidStringRandom() + ".ogg" }
+    const stamp = formatted(now, "%Y-%m-%d %H-%M-%S")
+    var name = stamp + ".ogg"
+    var number = 2
+    while gio.FileTest(gio.BuildFilename(LibraryFolder(), name), gio.FileTestExists()) {
+        name = stamp + " " + format.I32(number) + ".ogg"
+        number += 1
+    }
+    name
+}
+
+fn insertRecording(position i32, recording Recording, peaks col.Vec<f64>) void {
+    library.Edit(fn(&state libraryState) void capture(position, recording, peaks) {
+        state.shelf.items.Insert(position, recording.Clone())
+        state.shelf.peaks.Set(recording.Id, CopyPeaks(peaks))
+    })
+    SaveLibrary()
+    announce(.Added(text.Copy(recording.Id)))
+}
+
+/// Adds a file of the library folder as the newest recording.
+fn AddRecording(fileName String, title String, duration i64, peaks col.Vec<f64>) Recording {
+    const created = match gio.NewDateTimeNowLocal() {
+        Some(now): now.ToUnix()
+        None: 0
+    }
+    const recording = Recording {
+        Id = gio.UuidStringRandom() FileName = text.Copy(fileName) Title = text.Copy(title)
+        Created = created Duration = duration Transcript = ""
+    }
+    insertRecording(0, recording, peaks)
+    recording
+}
+
+/// Packs a recording for a move to another device.
+fn DescribeRecording(recording Recording) sinty.Variant {
+    var builder = sinty.NewVariantBuilder("(sssxxss)")
+    builder.Add(sinty.VariantText(recording.Id))
+    builder.Add(sinty.VariantText(sinty.MigrationPortablePath(recording.File())))
+    builder.Add(sinty.VariantText(recording.Title))
+    builder.Add(sinty.VariantInt64(recording.Created))
+    builder.Add(sinty.VariantInt64(recording.Duration))
+    builder.Add(sinty.VariantText(EncodePeaks(PeaksOf(recording.Id))))
+    builder.Add(sinty.VariantText(recording.Transcript))
+    builder.End()
+}
+
+/// Takes over a recording packed on another device, copying its file into the library.
+fn ReceiveRecording(data sinty.Variant) Option<Recording> {
+    const id = data.At(0).Text()
+    const known = FindRecording(id)
+    match known {
+        Some(recording): { return .Some(recording.Clone()) }
+        None: {}
+    }
+    const source = sinty.MigrationLocalPath(data.At(1).Text())
+    const recording = Recording {
+        Id = id FileName = gio.PathBasename(source) Title = data.At(2).Text()
+        Created = data.At(3).Int64() Duration = data.At(4).Int64() Transcript = data.At(6).Text()
+    }
+    const target = recording.File()
+    if !gio.FileTest(target, gio.FileTestExists()) {
+        match gio.FileCopy(source, target, gio.FileCopyFlagsNone()) {
+            Ok: {}
+            Err(problem): {
+                warn("cannot take " + data.At(1).Text() + ": " + problem.Message)
+                return .None
+            }
+        }
+    }
+    const created = recording.Created
+    const position = library.With(fn(state libraryState) i32 capture(created) {
+        var at = 0
+        while at < state.shelf.items.Len() && col.At(state.shelf.items, at).Created >= created { at += 1 }
+        at
+    })
+    insertRecording(position, recording, DecodePeaks(data.At(5).Text()))
+    .Some($recording)
+}
+
+fn editRecording(id String, change fn(&Recording) void) void {
+    library.Edit(fn(&state libraryState) void capture(id, change) {
+        const at = indexIn(state.shelf.items, id)
+        if at >= 0 { state.shelf.items.Edit(at, change) }
+    })
+}
+
+/// Tells the listeners that a recording changed.
+fn RecordingChanged(id String) void { announce(.Changed(text.Copy(id))) }
+
+fn RenameRecording(id String, title String) void {
+    const clean = texts.Trim(title)
+    const recording = FindRecording(id) else { return }
+    if clean == "" || clean == recording.Title return
+    editRecording(id, fn(&item Recording) void capture(clean) { item.Title = text.Copy(clean) })
+    SaveLibrary()
+    RecordingChanged(id)
+}
+
+fn SetTranscript(id String, transcript String) void {
+    editRecording(id, fn(&item Recording) void capture(transcript) { item.Transcript = text.Copy(transcript) })
+    SaveLibrary()
+}
+
+/// Stores the exact length and loudness of a recording once they are measured.
+fn MeasureRecording(id String, duration i64, peaks col.Vec<f64>) void {
+    editRecording(id, fn(&item Recording) void capture(duration) { item.Duration = duration })
+    library.Edit(fn(&state libraryState) void capture(id, peaks) { state.shelf.peaks.Set(id, CopyPeaks(peaks)) })
+    SaveLibrary()
+    RecordingChanged(id)
+}
+
+/// Replaces the audio of a recording with a new file, which also drops its transcript.
+fn ReplaceAudio(id String, path String, duration i64, peaks col.Vec<f64>) Result<bool, String> {
+    const recording = FindRecording(id) else { return .Ok(false) }
+    if gio.Rename(path, recording.File()) != 0 {
+        match gio.FileCopy(path, recording.File(), gio.FileCopyFlagsOverwrite()) {
+            Ok: { discard gio.Unlink(path) }
+            Err(problem): { return .Err(text.Copy(problem.Message)) }
+        }
+    }
+    editRecording(id, fn(&item Recording) void { item.Transcript = "" })
+    MeasureRecording(id, duration, peaks)
+    .Ok(true)
+}
+
+/// Moves a recording to the trash, or deletes it where there is no trash.
+fn RemoveRecording(id String) void {
+    const recording = FindRecording(id) else { return }
+    const path = recording.File()
+    match gio.FileTrash(path) {
+        Ok: {}
+        Err(_): {
+            if gio.Unlink(path) != 0 { warn("cannot delete " + recording.FileName) }
+        }
+    }
+    library.Edit(fn(&state libraryState) void capture(id) {
+        const at = indexIn(state.shelf.items, id)
+        if at >= 0 { discard state.shelf.items.RemoveAt(at) }
+        discard state.shelf.peaks.Remove(id)
+    })
+    SaveLibrary()
+    announce(.Removed(text.Copy(id)))
+}

@@ -1,0 +1,218 @@
+package voice
+
+import reals
+import sinty.collections as col
+import sit.gio as gio
+import texts
+
+fn second() i64 { NsPerSecond() }
+
+fn near(left f64, right f64, slack f64) bool { reals.Abs(left - right) < slack }
+
+fn spanIs(spans col.Vec<Span>, index i32, start i64, end i64) bool {
+    const span = col.At(spans, index)
+    span.Start == start && span.End == end
+}
+
+test "a fresh range is the whole recording" {
+    const range = NewTrimRange(10 * second())
+    expect(range.Start == 0)
+    expect(range.End == 10 * second())
+    expect(range.IsWhole())
+    expect(!range.ChangesAnything(.Keep))
+    expect(!range.ChangesAnything(.Remove))
+}
+
+test "the range stays inside the recording" {
+    var range = NewTrimRange(10 * second())
+    discard range.MoveStart(-5 * second())
+    expect(range.Start == 0)
+    discard range.MoveEnd(20 * second())
+    expect(range.End == 10 * second())
+    discard range.MoveEnd(4 * second())
+    discard range.MoveStart(9 * second())
+    expect(range.Start == 4 * second() - TrimMinLength())
+    discard range.MoveEnd(0)
+    expect(range.End == range.Start + TrimMinLength())
+    expect(range.Length() == TrimMinLength())
+}
+
+test "fractions given backwards are swapped" {
+    var range = NewTrimRange(8 * second())
+    range.SetFraction(0.75, 0.25)
+    expect(range.Start == 2 * second())
+    expect(range.End == 6 * second())
+    range.SetFraction(-1.0, 2.0)
+    expect(range.IsWhole())
+}
+
+test "keeping a selection" {
+    var range = NewTrimRange(10 * second())
+    discard range.MoveStart(2 * second())
+    discard range.MoveEnd(7 * second())
+    const spans = range.Kept(.Keep)
+    expect(spans.Len() == 1)
+    expect(spanIs(spans, 0, 2 * second(), 7 * second()))
+    expect(range.KeptDuration(.Keep) == 5 * second())
+}
+
+test "removing a selection" {
+    var range = NewTrimRange(10 * second())
+    discard range.MoveStart(2 * second())
+    discard range.MoveEnd(7 * second())
+    const spans = range.Kept(.Remove)
+    expect(spans.Len() == 2)
+    expect(spanIs(spans, 0, 0, 2 * second()))
+    expect(spanIs(spans, 1, 7 * second(), 10 * second()))
+    expect(range.KeptDuration(.Remove) == 5 * second())
+}
+
+test "removing a selection at the edges" {
+    var range = NewTrimRange(10 * second())
+    discard range.MoveEnd(3 * second())
+    const tail = range.Kept(.Remove)
+    expect(tail.Len() == 1)
+    expect(spanIs(tail, 0, 3 * second(), 10 * second()))
+    range.Reset()
+    discard range.MoveStart(6 * second())
+    const head = range.Kept(.Remove)
+    expect(head.Len() == 1)
+    expect(spanIs(head, 0, 0, 6 * second()))
+}
+
+test "samples and nanoseconds convert both ways" {
+    expect(SamplesFromNs(second(), 48000) == 48000)
+    expect(SamplesFromNs(second() / 2, 44100) == 22050)
+    expect(SamplesFromNs(-3, 48000) == 0)
+    expect(SamplesToNs(48000, 48000) == second())
+    expect(SamplesToNs(24000, 48000) == second() / 2)
+    const hours i64 = 18000 * second()
+    expect(SamplesFromNs(hours, 48000) == 864000000)
+    expect(SamplesToNs(SamplesFromNs(hours, 48000), 48000) == hours)
+}
+
+test "chunks keep only the wanted samples" {
+    var keep = col.NewVec<Span>()
+    keep.Push(NewSpan(0, 100))
+    keep.Push(NewSpan(300, 400))
+    const first = KeepInChunk(keep, 50, 100)
+    expect(first.Len() == 1)
+    expect(spanIs(first, 0, 0, 50))
+    const both = KeepInChunk(keep, 90, 250)
+    expect(both.Len() == 2)
+    expect(spanIs(both, 0, 0, 10))
+    expect(spanIs(both, 1, 210, 250))
+    expect(KeepInChunk(keep, 120, 100).Len() == 0)
+    expect(!PastAll(keep, 399))
+    expect(PastAll(keep, 400))
+}
+
+test "peaks are the loudest sample of a block" {
+    var builder = NewPeakBuilder(4)
+    builder.Feed(0)
+    builder.Feed(16384)
+    builder.Feed(-32768)
+    builder.Feed(0)
+    builder.Feed(100)
+    builder.Feed(-8192)
+    builder.Feed(0)
+    builder.Feed(0)
+    const peaks = builder.Finish()
+    expect(peaks.Len() == 2)
+    expect(col.NumberAt(peaks, 0) == 1.0)
+    expect(near(col.NumberAt(peaks, 1), 0.5, 0.000001))
+    expect(Loudness(0.0) == 0.0)
+    expect(Loudness(0.0005) == 0.0)
+}
+
+test "bucketing keeps the top of every bucket" {
+    var peaks = col.NewVec<f64>()
+    peaks.Push(0.1)
+    peaks.Push(0.9)
+    peaks.Push(0.2)
+    peaks.Push(0.3)
+    peaks.Push(0.5)
+    peaks.Push(0.4)
+    const two = BucketPeaks(peaks, 2)
+    expect(two.Len() == 2)
+    expect(col.NumberAt(two, 0) == 0.9)
+    expect(col.NumberAt(two, 1) == 0.5)
+    const many = BucketPeaks(peaks, 12)
+    expect(many.Len() == 12)
+    expect(col.NumberAt(many, 2) == 0.9)
+    expect(col.NumberAt(many, 3) == 0.9)
+    expect(col.NumberAt(BucketPeaks(col.NewVec<f64>(), 5), 4) == 0.0)
+}
+
+test "peaks survive slicing and encoding" {
+    var peaks = col.NewVec<f64>()
+    var at = 0
+    while at < 100 {
+        peaks.Push(f64.From(at) / 100.0)
+        at += 1
+    }
+    var spans = col.NewVec<Span>()
+    spans.Push(NewSpan(0, second()))
+    spans.Push(NewSpan(4 * second(), 5 * second()))
+    const sliced = SlicePeaks(peaks, 20, spans)
+    expect(sliced.Len() == 40)
+    expect(col.NumberAt(sliced, 20) == col.NumberAt(peaks, 80))
+    const decoded = DecodePeaks(EncodePeaks(sliced))
+    expect(decoded.Len() == 40)
+    expect(near(col.NumberAt(decoded, 39), col.NumberAt(sliced, 39), 0.003))
+    expect(PeakFromDb(-60.0) == 0.0)
+    expect(PeakFromDb(0.0) == 1.0)
+    expect(near(PeakFromDb(-20.0), 0.3162, 0.001))
+    expect(near(PeakFromDb(-6.0206), Loudness(0.5), 0.001))
+}
+
+test "timecodes" {
+    expect(Timecode(0, false) == "0:00")
+    expect(Timecode(65 * second(), false) == "1:05")
+    expect(Timecode(3723 * second(), false) == "1:02:03")
+    expect(Timecode(5 * second() + second() / 10 * 3, true) == "0:05.3")
+}
+
+test "the next title follows the highest number" {
+    expect(NextTitle(texts.NewList(), "Recording") == "Recording 1")
+    var some = texts.NewList()
+    some.Append("Recording 1")
+    some.Append("Meeting")
+    some.Append("Recording 7")
+    some.Append("Recording x")
+    expect(NextTitle(some, "Recording") == "Recording 8")
+}
+
+test "transcripts lose timestamps and notes" {
+    const raw = "[00:00:00.000 --> 00:00:02.000]   Hello  there.\n\n[00:00:02.000 --> 00:00:04.000]  See you (laughs) soon. [MUSIC]\n[BLANK_AUDIO]\n"
+    expect(CleanTranscript(raw) == "Hello there. See you soon.")
+    expect(CleanTranscript("") == "")
+}
+
+fn at(year i32, month i32, day i32, hour i32, minute i32) gio.DateTime {
+    match gio.NewDateTimeLocal(year, month, day, hour, minute, 0.0) {
+        Some(moment): moment
+        None: panic("no such time")
+    }
+}
+
+test "days are grouped" {
+    const now = at(2026, 9, 29, 10, 30)
+    expect(DateGroupKey(at(2026, 9, 29, 0, 5), now) == "today")
+    expect(DateGroupKey(at(2026, 9, 29, 23, 59), now) == "today")
+    expect(DateGroupKey(at(2026, 9, 28, 23, 59), now) == "yesterday")
+    expect(DateGroupKey(at(2026, 9, 23, 12, 0), now) == "week")
+    expect(DateGroupKey(at(2026, 9, 22, 12, 0), now) == "2026-09")
+    expect(DateGroupKey(at(2025, 12, 31, 12, 0), now) == "2025-12")
+    expect(DateGroupKey(at(2026, 12, 31, 20, 0), at(2027, 1, 1, 9, 0)) == "yesterday")
+}
+
+test "search looks at titles and transcripts" {
+    expect(SearchMatches("", "Anything", ""))
+    expect(SearchMatches("  ", "Anything", ""))
+    expect(SearchMatches("meet", "Team Meeting", ""))
+    expect(SearchMatches("MEETING team", "Team Meeting", ""))
+    expect(SearchMatches("budget", "Recording 3", "we talked about the budget"))
+    expect(!SearchMatches("budget lunch", "Recording 3", "we talked about the budget"))
+    expect(!SearchMatches("lecture", "Team Meeting", ""))
+}
