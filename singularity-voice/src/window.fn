@@ -117,10 +117,7 @@ fn WindowBusy() bool { jobRunning() || transcribing() }
 /// Tells whether this computer can turn speech into text.
 fn CanTranscribe() bool {
     ui.With(fn(state windowState) bool {
-        match state.transcriber {
-            Some(_): true
-            None: false
-        }
+        sinty.IsPresent(state.transcriber)
     })
 }
 
@@ -217,7 +214,7 @@ fn fillRecent() void {
         const card = NewRecordingCard(recording)
         const id = text.Copy(recording.Id)
         discard card.Button.OnClicked(fn() void capture($id) { ShowRecording(id) })
-        AttachRecordingMenu(card.Button.AsWidget(), recording.Id, openRecordingMenu)
+        AttachRecordingMenu(card.Button.AsWidget(), recording.Id)
         w.recentList.Append(card.Button)
         cards.Set(recording.Id, card)
     }
@@ -591,7 +588,7 @@ fn updateHeader(row sit.ListBoxRow, before sit.ListBoxRow) void {
 
 fn makeRow(recording voice.Recording) RecordingRow {
     const row = NewRecordingRow(recording)
-    AttachRecordingMenu(row.Row.AsWidget(), recording.Id, openRecordingMenu)
+    AttachRecordingMenu(row.Row.AsWidget(), recording.Id)
     const key = sinty.WidgetKey(row.Row)
     const id = text.Copy(recording.Id)
     ui.Edit(fn(&state windowState) void capture(row, key, id) {
@@ -810,7 +807,7 @@ fn StartRecording() void {
     w.recTime.SetLabel("0:00.0")
     w.recDevice.SetLabel(device.Label)
     match StartRecorder(device, gio.BuildFilename(voice.LibraryFolder(), name)) {
-        Ok: {}
+        Ok(_): {}
         Err(problem): {
             ShowProblem(w.window, tr("Recording Could Not Start"), problem)
             return
@@ -1120,7 +1117,7 @@ fn playSelection() void {
         startTicks()
         return
     }
-    const around = 3 * voice.NsPerSecond()
+    const around = voice.NsPerSecond() * 3
     const from = if range.Start > around { range.Start - around } else { 0 }
     PlayRange(from, if range.End + around < range.Duration { range.End + around } else { range.Duration })
     startTicks()
@@ -1229,7 +1226,7 @@ fn finishTrim(id String, name String, target String, copy bool, result Transcode
         return
     }
     match voice.ReplaceAudio(id, target, result.Duration, result.Peaks) {
-        Ok: {}
+        Ok(_): {}
         Err(problem): {
             discard gio.Unlink(target)
             ShowProblem(w.window, failure, problem)
@@ -1265,7 +1262,7 @@ fn OpenExport() void {
         Some(_): saved
         None: text.Copy(first)
     }
-    const row = sinty.NewOptionsSelectionRow(tr("Format"), $options, wanted)
+    const row = sinty.NewOptionsSelectionRow(tr("Format"), options, wanted)
     group.AddRow(row.Row())
     dialog.CustomArea().Append(group.Root)
     const id = text.Copy(recording.Id)
@@ -1306,11 +1303,12 @@ fn chooseTarget(id String, formatId String) void {
         match asked.SaveFinish($result) {
             Ok(path): { ExportRecording(source, encoding, path, fn() void {}) }
             Err(problem): {
+                const message = sit.DialogErrorMessage(problem)
                 match problem {
                     Dismissed: {}
                     _: {
                         const open = parts() else { return }
-                        ShowProblem(open.window, tr("Can't Export the Recording"), sit.DialogErrorMessage(problem))
+                        ShowProblem(open.window, tr("Can't Export the Recording"), message)
                     }
                 }
             }
@@ -1470,13 +1468,17 @@ fn setTranscribing(running bool) void {
     ui.Edit(fn(&state windowState) void capture(running) { state.transcribing = running })
 }
 
+fn copiedTranscriber(kept Option<Transcriber>) Option<Transcriber> {
+    match kept {
+        Some(found): .Some(CopyTranscriber(found))
+        None: .None
+    }
+}
+
 /// Turns the speech of the recording shown into text; the handler runs once it is over.
 fn TranscribeCurrent($done fn() void) void {
     const chosen = ui.With(fn(state windowState) Option<Transcriber> {
-        match state.transcriber {
-            Some(found): .Some(CopyTranscriber(found))
-            None: .None
-        }
+        copiedTranscriber(state.transcriber)
     })
     const recording = CurrentRecording() else {
         done()
@@ -1498,8 +1500,9 @@ fn TranscribeCurrent($done fn() void) void {
     const wav = gio.BuildFilename(folder, "speech-" + recording.Id + ".wav")
     const id = text.Copy(recording.Id)
     const job = readJob(recording, wav, SpeechFormat().Chain, col.NewVec<voice.Span>())
+    const finished = sinty.NewAction($done)
     discard RunTranscode($job, fn(fraction f64) void { discard fraction },
-        fn(result TranscodeResult) void capture($id, $wav, $backend, $done) {
+        fn(result TranscodeResult) void capture($id, $wav, $backend, $finished) {
             const target = text.Copy(id)
             const sound = text.Copy(wav)
             if !result.Ok {
@@ -1508,13 +1511,16 @@ fn TranscribeCurrent($done fn() void) void {
                 } else {
                     tr("Can't read the recording")
                 }))
-                done()
+                finished.Call()
                 return
             }
+            const over = finished.Clone()
+            const spokenOf = text.Copy(target)
+            const heard = text.Copy(sound)
             Transcribe(backend, sessionBus(), sound, settings().GetString("transcription-language"),
-                fn(spoken Result<String, String>) void capture(target, sound, done) {
-                    finishTranscript(target, sound, spoken)
-                    done()
+                fn(spoken Result<String, String>) void capture($spokenOf, $heard, $over) {
+                    finishTranscript(spokenOf, heard, spoken)
+                    over.Call()
                 })
         })
 }
@@ -1522,7 +1528,7 @@ fn TranscribeCurrent($done fn() void) void {
 fn finishTranscript(id String, wav String, spoken Result<String, String>) void {
     var problem = ""
     match spoken {
-        Ok(words): { voice.SetTranscript(id, if words != "" { words } else { tr("No speech was recognized.") }) }
+        Ok(words): { voice.SetTranscript(id, if words != "" { text.Copy(words) } else { tr("No speech was recognized.") }) }
         Err(message): { problem = text.Copy(message) }
     }
     discard gio.Unlink(wav)
@@ -1711,7 +1717,7 @@ fn forgetWindow() void {
 }
 
 fn cannotMove(message String) Result<void, sinty.MigrationError> {
-    .Err(sinty.MigrationError { Failure = .Unsupported Message = message })
+    .Err(sinty.MigrationError { Failure = .Unsupported Message = text.Copy(message) })
 }
 
 /// Tells whether the window can move to another device now.

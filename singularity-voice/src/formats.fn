@@ -24,7 +24,9 @@ struct ExportFormat implements col.Cloner<ExportFormat> {
 var knownFormats Option<col.Vec<ExportFormat>> = .None
 
 fn newFormat(id String, label String, extension String, mime String, chain String) ExportFormat {
-    ExportFormat { Id = id Label = label Extension = extension Mime = mime Chain = chain }
+    ExportFormat {
+        Id = text.Copy(id) Label = text.Copy(label) Extension = text.Copy(extension) Mime = text.Copy(mime) Chain = text.Copy(chain)
+    }
 }
 
 fn aacEncoder() String {

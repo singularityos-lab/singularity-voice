@@ -57,31 +57,31 @@ fn drawMini(snapshot sinty.Snapshot, peaks col.Vec<f64>, w f64, h f64, color sin
 }
 
 /// Opens the menu of a recording with the secondary button, a long press, the menu key or Shift+F10.
-fn AttachRecordingMenu(widget sit.WidgetRef, id String, open fn(sit.WidgetRef, i32, i32, String) void) void {
+fn AttachRecordingMenu(widget sit.WidgetRef, id String) void {
     const click = sit.NewGestureClick()
     click.SetButton(3)
     const clicked = text.Copy(id)
-    discard click.OnPressed(fn(presses i32, x f64, y f64) void capture(click, widget, open, $clicked) {
+    discard click.OnPressed(fn(presses i32, x f64, y f64) void capture(click, widget, $clicked) {
         discard presses
         discard click.SetState(.Claimed)
-        open(widget, pixel(x), pixel(y), clicked)
+        openRecordingMenu(widget, pixel(x), pixel(y), clicked)
     })
     widget.AddController(click)
     const hold = sit.NewGestureLongPress()
     hold.SetTouchOnly(true)
     const held = text.Copy(id)
-    discard hold.OnPressed(fn(x f64, y f64) void capture(hold, widget, open, $held) {
+    discard hold.OnPressed(fn(x f64, y f64) void capture(hold, widget, $held) {
         discard hold.SetState(.Claimed)
-        open(widget, pixel(x), pixel(y), held)
+        openRecordingMenu(widget, pixel(x), pixel(y), held)
     })
     widget.AddController(hold)
     const keys = sit.NewEventControllerKey()
     const pressed = text.Copy(id)
-    discard keys.OnKeyPressed(fn(key u32, code u32, state u32) bool capture(widget, open, $pressed) {
+    discard keys.OnKeyPressed(fn(key u32, code u32, state u32) bool capture(widget, $pressed) {
         discard code
         const shifted = key == sit.KeyF10() && (state & sit.ModifierTypeShiftMask()) != 0
         if key != sit.KeyMenu() && !shifted return false
-        open(widget, widget.GetWidth() / 2, widget.GetHeight() / 2, pressed)
+        openRecordingMenu(widget, widget.GetWidth() / 2, widget.GetHeight() / 2, pressed)
         true
     })
     widget.AddController(keys)

@@ -15,7 +15,7 @@ fn ShareRecording(window sinty.AppWindow, recording voice.Recording) void {
     const target = gio.BuildFilename(folder, texts.Replace(recording.Title, "/", "-") + ".ogg")
     var files = texts.NewList()
     match gio.FileCopy(recording.File(), target, gio.FileCopyFlagsOverwrite()) {
-        Ok: { files.Append(target) }
+        Ok: { files.Append(text.Copy(target)) }
         Err(_): { files.Append(recording.File()) }
     }
     discard services.ShareFiles(window.Window, files)
@@ -26,7 +26,7 @@ fn RevealFile(window sinty.AppWindow, path String) void {
     const launcher = sit.NewFileLauncher(.Some(text.Copy(path)))
     launcher.OpenContainingFolderAsync(.Some(window.Window), .None, fn(result Result<bool, sit.LaunchError>) void capture(window) {
         match result {
-            Ok: {}
+            Ok(_): {}
             Err(problem): {
                 match problem {
                     Dismissed(_): {}

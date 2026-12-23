@@ -27,8 +27,20 @@ var player playerState = playerState {
 
 /// Prepares playback and follows it: the first handler runs when it starts or pauses, the second at the end.
 fn OpenPlayer($playing fn() void, $ended fn() void) void {
-    const playbin = media.NewNamedElement("playbin", "voice-player")
-    var watch Option<media.BusWatch> = .None
+    var held = media.NewNamedElement("playbin", "voice-player")
+    var watch = preparedPlaybin(held)
+    var onPlaying Option<sinty.Action> = .Some(sinty.NewAction($playing))
+    var onEnded Option<sinty.Action> = .Some(sinty.NewAction($ended))
+    player.Edit(fn(&state playerState) void capture(&held, &watch, &onPlaying, &onEnded) {
+        state.playbin = replace held with .None
+        state.watch = replace watch with .None
+        state.onPlaying = replace onPlaying with .None
+        state.onEnded = replace onEnded with .None
+    })
+}
+
+/// Gives the player its sink and its speed filter, and follows its messages.
+fn preparedPlaybin(playbin Option<media.Element>) Option<media.BusWatch> {
     match playbin {
         Some(element): {
             match NewPlaybackSink() {
@@ -39,24 +51,11 @@ fn OpenPlayer($playing fn() void, $ended fn() void) void {
                 Some(tempo): { discard element.SetElement("audio-filter", tempo) }
                 None: {}
             }
-            match element.Bus() {
-                Some(bus): {
-                    watch = .Some(media.WatchBus($bus, fn(message media.Message) void { readPlayerMessage(message) }))
-                }
-                None: {}
-            }
+            const bus = element.Bus() else { return .None }
+            .Some(media.WatchBus($bus, fn(message media.Message) void { readPlayerMessage(message) }))
         }
-        None: {}
+        None: .None
     }
-    var held = playbin
-    var onPlaying Option<sinty.Action> = .Some(sinty.NewAction($playing))
-    var onEnded Option<sinty.Action> = .Some(sinty.NewAction($ended))
-    player.Edit(fn(&state playerState) void capture(&held, &watch, &onPlaying, &onEnded) {
-        state.playbin = replace held with .None
-        state.watch = replace watch with .None
-        state.onPlaying = replace onPlaying with .None
-        state.onEnded = replace onEnded with .None
-    })
 }
 
 fn playbinElement() Option<media.Element> {

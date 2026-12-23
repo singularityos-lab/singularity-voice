@@ -168,12 +168,16 @@ fn openFiles(files texts.List) void {
             gio.Warning("singularity-voice", "Recorder: bad moment link " + uri)
             continue
         }
-        const query = match parsed.Query {
-            Some(found): found
-            None: ""
-        }
+        const query = optionalText(parsed.Query)
         const seconds = sinty.ParseInt(queryValue(query, "t"))
         OpenMoment(queryValue(query, "id"), i64.From(seconds))
+    }
+}
+
+fn optionalText(value Option<String>) String {
+    match value {
+        Some(found): text.Copy(found)
+        None: ""
     }
 }
 
@@ -183,7 +187,10 @@ fn queryValue(query String, key String) String {
     var at = 0
     while at < pairs.Len() {
         const halves = texts.Cut(pairs.At(at), "=")
-        if halves.Found && halves.Before == key { found = text.Copy(halves.After) }
+        if halves.Found && halves.Before == key {
+            const plain = gio.UriUnescape(halves.After, "", false) else { text.Copy(halves.After) }
+            found = plain
+        }
         at += 1
     }
     found

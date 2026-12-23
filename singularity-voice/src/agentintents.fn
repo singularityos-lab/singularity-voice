@@ -17,9 +17,9 @@ struct refusal {
     message String
 }
 
-fn refuse(failure sinty.IntentFailure, message String) refusal { refusal { failure = failure message = message } }
+fn refuse(failure sinty.IntentFailure, message String) refusal { refusal { failure = failure message = text.Copy(message) } }
 
-fn answerWith(call sinty.AgentCall, result Result<json.Members, refusal>) void {
+fn answerWith(call sinty.AgentCall, $result Result<json.Members, refusal>) void {
     match result {
         Ok(members): { sinty.ReplyIntent(call, json.MembersText($members, false)) }
         Err(problem): { sinty.FailIntent(call, problem.failure, problem.message) }
@@ -163,8 +163,8 @@ fn after(milliseconds u32, $then fn() void) void {
 }
 
 /// Answers a call that takes a while, keeping the application alive until then.
-fn finish(host sinty.AppHost, call sinty.AgentCall, result Result<json.Members, refusal>) void {
-    answerWith(call, result)
+fn finish(host sinty.AppHost, call sinty.AgentCall, $result Result<json.Members, refusal>) void {
+    answerWith(call, $result)
     host.Release()
 }
 
@@ -175,14 +175,15 @@ fn recordIntent(host sinty.AppHost, call sinty.AgentCall) void {
         return
     }
     StartRecording()
-    waitUntil(40, fn() bool { !RecorderIdle() }, fn() void capture(host, call) {
+    const kept = sinty.KeepAgentCall(call)
+    waitUntil(40, fn() bool { !RecorderIdle() }, fn() void capture(host, $kept) {
         if Phase() != .Recording {
-            finish(host, call, .Err(refuse(.Failed, "recording did not start; check the microphone in Settings")))
+            finish(host, kept, .Err(refuse(.Failed, "recording did not start; check the microphone in Settings")))
             return
         }
         var fields = status()
         fields.SetText("next", "voice_stop saves it, voice_stop with discard true throws it away")
-        finish(host, call, .Ok($fields))
+        finish(host, kept, .Ok($fields))
     })
 }
 
@@ -194,12 +195,13 @@ fn pauseIntent(host sinty.AppHost, call sinty.AgentCall) void {
     }
     const want = !flagArgument(call, "resume", false)
     if (Phase() == .Recording) == want { TogglePause() }
-    after(100, fn() void capture(host, call, want) {
+    const kept = sinty.KeepAgentCall(call)
+    after(100, fn() void capture(host, $kept, want) {
         if (Phase() == .Paused) != want {
-            finish(host, call, .Err(refuse(.Failed, "the recorder did not " + (if want { "pause" } else { "resume" }))))
+            finish(host, kept, .Err(refuse(.Failed, "the recorder did not " + (if want { "pause" } else { "resume" }))))
             return
         }
-        finish(host, call, .Ok(status()))
+        finish(host, kept, .Ok(status()))
     })
 }
 
@@ -213,8 +215,10 @@ fn stopIntent(host sinty.AppHost, call sinty.AgentCall) void {
     const before = voice.RecordingCount()
     ForgetRecordingEnd()
     if drop { CancelRecorder() } else { StopRecorder() }
-    waitUntil(200, fn() bool { sinty.IsPresent(LastRecordingEnd()) }, fn() void capture(host, call, drop, before) {
-        after(100, fn() void capture(host, call, drop, before) { finish(host, call, stopped(drop, before)) })
+    const kept = sinty.KeepAgentCall(call)
+    waitUntil(200, fn() bool { sinty.IsPresent(LastRecordingEnd()) }, fn() void capture(host, $kept, drop, before) {
+        const answered = sinty.KeepAgentCall(kept)
+        after(100, fn() void capture(host, $answered, drop, before) { finish(host, answered, stopped(drop, before)) })
     })
 }
 
@@ -264,8 +268,9 @@ fn trimIntent(host sinty.AppHost, call sinty.AgentCall) void {
     const old = recording.Duration
     const id = text.Copy(recording.Id)
     const second = reals.Of(voice.NsPerSecond())
+    const kept = sinty.KeepAgentCall(call)
     TrimRecording(recording.Id, reals.Whole(from * second), reals.Whole(to * second), mode, copy,
-        fn() void capture(host, call, copy, before, old, $id) { finish(host, call, trimmed(id, copy, before, old)) })
+        fn() void capture(host, $kept, copy, before, old, $id) { finish(host, kept, trimmed(id, copy, before, old)) })
 }
 
 fn trimmed(id String, copy bool, before i32, old i64) Result<json.Members, refusal> {
@@ -322,8 +327,9 @@ fn exportIntent(host sinty.AppHost, call sinty.AgentCall) void {
     discard gio.MkdirWithParents(gio.PathDirname(path), 493)
     const written = text.Copy(path)
     const formatId = text.Copy(chosen.Id)
-    ExportRecording(recording.Id, chosen.Id, path, fn() void capture(host, call, existed, $written, $formatId) {
-        finish(host, call, exported(written, formatId, existed))
+    const kept = sinty.KeepAgentCall(call)
+    ExportRecording(recording.Id, chosen.Id, path, fn() void capture(host, $kept, existed, $written, $formatId) {
+        finish(host, kept, exported(written, formatId, existed))
     })
 }
 
@@ -359,7 +365,8 @@ fn transcribeIntent(host sinty.AppHost, call sinty.AgentCall) void {
     const before = text.Copy(recording.Transcript)
     const id = text.Copy(recording.Id)
     ShowRecording(recording.Id)
-    TranscribeCurrent(fn() void capture(host, call, $before, $id) { finish(host, call, transcribed(id, before)) })
+    const kept = sinty.KeepAgentCall(call)
+    TranscribeCurrent(fn() void capture(host, $kept, $before, $id) { finish(host, kept, transcribed(id, before)) })
 }
 
 fn transcribed(id String, before String) Result<json.Members, refusal> {
@@ -382,7 +389,7 @@ fn listIntent(call sinty.AgentCall) json.Members {
         const recording = col.At(recordings, at)
         at += 1
         if query != "" && !voice.SearchMatches(query, recording.Title, recording.Transcript) { continue }
-        rows.PushBack(tree.Value.Object(json.MembersObject(described(recording))))
+        rows.Add(tree.Value.Object(json.MembersObject(described(recording))))
     }
     var fields = json.NewMembers()
     fields.Set("recordings", tree.Value.Array($rows))

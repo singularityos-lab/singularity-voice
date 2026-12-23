@@ -103,13 +103,17 @@ fn clonedCallback<T>(callback Option<sinty.Callback<T>>) Option<sinty.Callback<T
     }
 }
 
+fn copiedEnd(kept Option<RecordingEnd>) Option<RecordingEnd> {
+    match kept {
+        Some(end): .Some(end.Clone())
+        None: .None
+    }
+}
+
 /// How the last recording ended, since ForgetRecordingEnd.
 fn LastRecordingEnd() Option<RecordingEnd> {
     recorder.With(fn(state recorderState) Option<RecordingEnd> {
-        match state.lastEnd {
-            Some(end): .Some(end.Clone())
-            None: .None
-        }
+        copiedEnd(state.lastEnd)
     })
 }
 
@@ -123,7 +127,14 @@ fn finishRecording(ok bool, problem String) void {
         clonedCallback<RecordingEnd>(state.onFinished)
     })
     const finished = handler else { return }
-    finished.Call(RecordingEnd { Ok = ok Problem = problem })
+    finished.Call(RecordingEnd { Ok = ok Problem = text.Copy(problem) })
+}
+
+fn elementFor(device Option<media.MediaDevice>) Option<media.Element> {
+    match device {
+        Some(found): found.CreateElement("")
+        None: .None
+    }
 }
 
 fn openSource(input InputDevice) Result<media.Element, String> {
@@ -138,14 +149,9 @@ fn openSource(input InputDevice) Result<media.Element, String> {
         discard file.SetText("location", origin)
         return .Ok($bin)
     }
-    match input.Device {
-        Some(device): {
-            const element = device.CreateElement("")
-            match element {
-                Some(found): { return .Ok($found) }
-                None: {}
-            }
-        }
+    const chosen = elementFor(input.Device)
+    match chosen {
+        Some(found): { return .Ok($found) }
         None: {}
     }
     const source = media.NewElement("autoaudiosrc") else { return .Err(tr("No audio input")) }
@@ -328,7 +334,7 @@ struct TranscodeJob {
 }
 
 fn failedTranscode(problem String) TranscodeResult {
-    TranscodeResult { Ok = false Problem = problem Duration = 0 Peaks = col.NewVec<f64>() }
+    TranscodeResult { Ok = false Problem = text.Copy(problem) Duration = 0 Peaks = col.NewVec<f64>() }
 }
 
 struct progressState {
@@ -403,7 +409,7 @@ fn openEncoder(job TranscodeJob) Result<Option<encoder>, String> {
 
 fn sampleAt(address u64, index i64) i32 {
     const offset = usize.From(index * 2) else { return 0 }
-    const base = usize.From(address) else { return 0 }
+    const base = usize.From(address)
     // SAFETY: the caller keeps the mapped samples alive and index inside them.
     unsafe { return i32.From(*pointerFromAddress<*const i16>(base + offset)) }
 }
@@ -411,6 +417,16 @@ fn sampleAt(address u64, index i64) i32 {
 fn unsigned(value i64) u64 {
     const converted = u64.From(value) else { return 0 }
     converted
+}
+
+fn writePart(encode Option<encoder>, sample media.Sample, part voice.Span, start i64, end i64) void {
+    match encode {
+        Some(found): {
+            discard found.source.PushSamplePart(sample, unsigned(part.Start * 2),
+                unsigned(part.Length() * 2), unsigned(start), unsigned(end - start))
+        }
+        None: {}
+    }
 }
 
 fn closeEncoder(encode Option<encoder>) void {
@@ -477,13 +493,7 @@ fn transcode(job TranscodeJob, token concurrent.Cancellation, report fn(f64) voi
             const part = col.At(parts, index)
             const start = voice.SamplesToNs(written, audioRate())
             const end = voice.SamplesToNs(written + part.Length(), audioRate())
-            match encode {
-                Some(found): {
-                    discard found.source.PushSamplePart(sample, unsigned(part.Start * 2),
-                        unsigned(part.Length() * 2), unsigned(start), unsigned(end - start))
-                }
-                None: {}
-            }
+            writePart(encode, sample, part, start, end)
             written += part.Length()
             index += 1
         }
@@ -514,19 +524,27 @@ fn transcode(job TranscodeJob, token concurrent.Cancellation, report fn(f64) voi
     }
 }
 
+fn problemText(message media.Message) String {
+    const failure = message.Problem()
+    text.Copy(failure.Text)
+}
+
 fn decodeProblem(bus media.Bus) String {
     while true {
         const message = bus.Pop(0) else { break }
-        if message.Name() == "error" return message.Problem().Text
+        if message.Name() == "error" return problemText(message)
     }
     ""
 }
 
 fn finishEncoder(encode Option<encoder>) String {
-    const held = match encode {
-        Some(found): found
-        None: { return "" }
+    match encode {
+        Some(found): finishFile(found)
+        None: ""
     }
+}
+
+fn finishFile(held encoder) String {
     discard held.source.PushEnd()
     var outcome = tr("Can't write the file")
     match held.graph.Bus() {
@@ -540,7 +558,7 @@ fn finishEncoder(encode Option<encoder>) String {
                     break
                 }
                 if name == "error" {
-                    outcome = message.Problem().Text
+                    outcome = problemText(message)
                     break
                 }
             }

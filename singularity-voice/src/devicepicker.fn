@@ -37,7 +37,8 @@ struct DevicePicker {
     }
 
     fn syncActive(self) void {
-        const active = FindDevice(settings().GetString("input-device")).Id
+        const chosen = FindDevice(settings().GetString("input-device"))
+        const active = text.Copy(chosen.Id)
         const id = self.key()
         const list = InputDevices()
         self.setSyncing(true)
@@ -98,7 +99,10 @@ struct DevicePicker {
 }
 
 /// The name of the input recordings are made from.
-fn CurrentDeviceLabel() String { FindDevice(settings().GetString("input-device")).Label }
+fn CurrentDeviceLabel() String {
+    const chosen = FindDevice(settings().GetString("input-device"))
+    text.Copy(chosen.Label)
+}
 
 fn NewDevicePicker($chosen fn() void) DevicePicker {
     const root = sit.NewBox(.Vertical, 2)

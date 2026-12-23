@@ -137,7 +137,7 @@ fn Transcribe(
                             }
                             done(.Ok(voice.CleanTranscript(output.Output)))
                         }
-                        Err(problem): { done(.Err(problem)) }
+                        Err(problem): { done(.Err(text.Copy(problem))) }
                     }
                 })
             if !started { gio.Warning("singularity-voice", "Recorder: cannot start a worker") }

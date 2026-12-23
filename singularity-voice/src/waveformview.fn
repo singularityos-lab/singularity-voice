@@ -233,7 +233,7 @@ struct WaveformView {
                 discard range
                 if mode == .Trim {
                     const half = voice.NsPerSecond() / 2
-                    const delta = if left { 0 - half } else { half }
+                    const delta = if left { -half } else { half }
                     const end = (state & sit.ModifierTypeShiftMask()) != 0
                     self.EditRange(fn(&edited voice.TrimRange) void capture(delta, end) {
                         if end {
@@ -267,8 +267,9 @@ fn placeOf(time i64, duration i64, width f64) f64 {
 
 fn NewWaveformView() WaveformView {
     const key = waveSerial.Edit(fn(&next u64) u64 {
-        next += 1
-        next
+        const made = next + 1
+        next = made
+        made
     })
     const id = format.U64(key)
     waves.Edit(fn(&all col.Map<waveState>) void capture(id) {
