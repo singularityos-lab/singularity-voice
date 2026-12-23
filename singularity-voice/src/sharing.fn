@@ -39,5 +39,7 @@ fn RevealFile(window sinty.AppWindow, path String) void {
 
 /// Tells that something went wrong.
 fn ShowProblem(window sinty.AppWindow, title String, message String) void {
-    sinty.NewMessageDialog(window.Window, title, "dialog-error-symbolic", message, tr("OK")).Present()
+    const dialog = sinty.NewMessageDialog(window.Window, title, "dialog-error-symbolic", message, tr("OK"))
+    dialog.Dialog.Window.SetModal(true)
+    dialog.Present()
 }

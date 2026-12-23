@@ -833,6 +833,7 @@ fn ConfirmDiscard() void {
     if RecorderIdle() return
     const dialog = sinty.NewConfirmDialog(w.window.Window, tr("Discard This Recording?"), "user-trash-symbolic",
         tr("Discards the recording so far."), tr("Discard"), .Destructive)
+    dialog.Dialog.Window.SetModal(true)
     dialog.SetSecondary(tr("Save"), .Suggested)
     dialog.OnResponse(fn(answer sinty.ConfirmResponse) void {
         match answer {
@@ -1249,6 +1250,7 @@ fn OpenExport() void {
     }
     const dialog = sinty.NewConfirmDialog(w.window.Window, tr("Export Recording"), "audio-x-generic", "",
         tr("Export…"), .Suggested)
+    dialog.Dialog.Window.SetModal(true)
     dialog.Dialog.Window.SetDefaultSize(420, 0)
     const group = sinty.NewPreferencesGroup(tr("File"))
     var options = col.NewVec<sinty.AppSettingOption>()
@@ -1409,6 +1411,7 @@ fn OpenRename(id String) void {
     const recording = voice.FindRecording(id) else { return }
     const dialog = sinty.NewConfirmDialog(w.window.Window, tr("Rename Recording"), "audio-x-generic", "",
         tr("Rename"), .Suggested)
+    dialog.Dialog.Window.SetModal(true)
     dialog.Dialog.Window.SetDefaultSize(420, 0)
     const group = sinty.NewPreferencesGroup("")
     const entry = sinty.NewEntryRow(tr("Name"), recording.Title)
@@ -1450,6 +1453,7 @@ fn ConfirmDelete(id String) void {
     const recording = voice.FindRecording(id) else { return }
     const dialog = sinty.NewConfirmDialog(w.window.Window, i18n.Fill1(tr("Delete “%s”?"), recording.Title),
         "user-trash-symbolic", tr("Moves the recording to the trash."), tr("Delete"), .Destructive)
+    dialog.Dialog.Window.SetModal(true)
     const doomed = text.Copy(id)
     dialog.OnResponse(fn(answer sinty.ConfirmResponse) void capture($doomed) {
         if answer == .Primary { DeleteRecording(doomed) }
