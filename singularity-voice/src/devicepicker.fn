@@ -60,7 +60,6 @@ struct DevicePicker {
     }
 
     fn rebuild(self, chosen sinty.Action) void {
-        sit.ReleaseChildren(self.options)
         while true {
             const child = self.options.GetFirstChild() else { break }
             self.options.Remove(child)

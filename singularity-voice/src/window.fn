@@ -148,7 +148,6 @@ fn classed(widget sit.Widget, classes [String]) void {
 }
 
 fn clearBox(box sit.Box) void {
-    sit.ReleaseChildren(box)
     while true {
         const child = box.GetFirstChild() else { break }
         box.Remove(child)
@@ -634,7 +633,6 @@ fn FollowLibrary() void {
                 const key = sinty.WidgetKey(row.Row)
                 w.animator.Remove(row.Row, fn() void capture(w, row) {
                     w.list.Remove(row.Row)
-                    sit.ReleaseWidget(row.Row)
                     w.list.InvalidateHeaders()
                     syncNoResults()
                 })
