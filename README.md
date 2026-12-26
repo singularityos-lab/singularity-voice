@@ -2,9 +2,9 @@
 
 > [!IMPORTANT]
 > Report bugs and request features in the
-> [Singularity Desktop tracker](https://github.com/singularityos-lab/singularity-desktop/issues/new/choose).
+> [Sinty Desktop tracker](https://github.com/singularityos-lab/singularity-desktop/issues/new/choose).
 
-Recorder for the [Singularity Desktop Environment](https://github.com/singularityos-lab): record voice notes and meetings.
+Recorder for the [Sinty Desktop Environment](https://github.com/singularityos-lab): record voice notes and meetings.
 
 ## Requirements
 
