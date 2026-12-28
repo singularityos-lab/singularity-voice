@@ -148,6 +148,7 @@ fn classed(widget sit.Widget, classes [String]) void {
 }
 
 fn clearBox(box sit.Box) void {
+    sit.ReleaseChildren(box)
     while true {
         const child = box.GetFirstChild() else { break }
         box.Remove(child)
