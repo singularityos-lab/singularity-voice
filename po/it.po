@@ -1,0 +1,390 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: singularity-voice\n"
+"Language: it\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#, c-format
+msgid "%-d %B %Y"
+msgstr "%-d %B %Y"
+
+#, c-format
+msgid "%-d %B at %H:%M"
+msgstr "%-d %B alle %H:%M"
+
+msgid "%A at %H:%M"
+msgstr "%A alle %H:%M"
+
+msgid "%H:%M"
+msgstr "%H:%M"
+
+#, c-format
+msgid "%d recording"
+msgid_plural "%d recordings"
+msgstr[0] "%d registrazione"
+msgstr[1] "%d registrazioni"
+
+#, c-format
+msgid "%s (Trimmed)"
+msgstr "%s (tagliata)"
+
+#, c-format
+msgid "%s to %s"
+msgstr "Da %s a %s"
+
+msgid "AAC (M4A)"
+msgstr "AAC (M4A)"
+
+msgid "Add Moment to a Note…"
+msgstr "Aggiungi momento a una nota…"
+
+msgid "Audio input unusable"
+msgstr "Ingresso audio inutilizzabile"
+
+#, c-format
+msgid "Audio recording, %s"
+msgstr "Registrazione audio, %s"
+
+msgid "Back 10 Seconds"
+msgstr "Indietro di 10 secondi"
+
+msgid "Can't Export the Recording"
+msgstr "Impossibile esportare la registrazione"
+
+msgid "Can't Open the Folder"
+msgstr "Impossibile aprire la cartella"
+
+msgid "Can't Transcribe the Recording"
+msgstr "Impossibile trascrivere la registrazione"
+
+msgid "Can't Trim the Recording"
+msgstr "Impossibile tagliare la registrazione"
+
+msgid "Can't open the audio input"
+msgstr "Impossibile aprire l'ingresso audio"
+
+msgid "Can't read the recording"
+msgstr "Impossibile leggere la registrazione"
+
+msgid "Can't write the file"
+msgstr "Impossibile scrivere il file"
+
+msgid "Cancel"
+msgstr "Annulla"
+
+msgid "Choose a Microphone"
+msgstr "Scegli un microfono"
+
+msgid "Close Recording"
+msgstr "Chiudi registrazione"
+
+msgid "Close Window"
+msgstr "Chiudi finestra"
+
+msgid "Copy Transcript"
+msgstr "Copia trascrizione"
+
+msgid "Delete"
+msgstr "Elimina"
+
+#, c-format
+msgid "Delete “%s”?"
+msgstr "Eliminare “%s”?"
+
+msgid "Delete…"
+msgstr "Elimina…"
+
+msgid "Discard"
+msgstr "Scarta"
+
+msgid "Discard Recording"
+msgstr "Scarta registrazione"
+
+msgid "Discard This Recording?"
+msgstr "Scartare questa registrazione?"
+
+msgid "Discards the recording so far."
+msgstr "Scarta quanto registrato finora."
+
+msgid "Done"
+msgstr "Fatto"
+
+msgid "Drag the handles or across the waveform. The arrow keys move the start, Shift and the arrow keys move the end."
+msgstr "Trascina le maniglie o lungo la forma d'onda. Le frecce spostano l'inizio, Maiusc e le frecce spostano la fine."
+
+msgid "Edit"
+msgstr "Modifica"
+
+msgid "Export"
+msgstr "Esporta"
+
+msgid "Export Recording"
+msgstr "Esporta registrazione"
+
+#, c-format
+msgid "Exported %s"
+msgstr "Esportata %s"
+
+#, c-format
+msgid "Exporting %s…"
+msgstr "Esportazione di %s…"
+
+msgid "Export…"
+msgstr "Esporta…"
+
+msgid "FLAC"
+msgstr "FLAC"
+
+msgid "File"
+msgstr "File"
+
+msgid "Finish Recording"
+msgstr "Termina registrazione"
+
+msgid "Finish the recording before moving Recorder"
+msgstr "Termina la registrazione prima di spostare Registratore"
+
+msgid "Format"
+msgstr "Formato"
+
+msgid "Forward 10 Seconds"
+msgstr "Avanti di 10 secondi"
+
+msgid "Keep Selection"
+msgstr "Mantieni selezione"
+
+msgid "MP3"
+msgstr "MP3"
+
+msgid "Microphone"
+msgstr "Microfono"
+
+msgid "Moment"
+msgstr "Momento"
+
+msgid "Moves the recording to the trash."
+msgstr "Sposta la registrazione nel Cestino."
+
+msgid "Name"
+msgstr "Nome"
+
+msgid "New Recording"
+msgstr "Nuova registrazione"
+
+#, c-format
+msgid "New length: %s"
+msgstr "Nuova durata: %s"
+
+msgid "No Export Formats"
+msgstr "Nessun formato di esportazione"
+
+msgid "No Recordings Yet"
+msgstr "Ancora nessuna registrazione"
+
+msgid "No Results"
+msgstr "Nessun risultato"
+
+msgid "No audio encoders are installed on this system."
+msgstr "Nessun codificatore audio installato su questo sistema."
+
+msgid "No audio input"
+msgstr "Nessun ingresso audio"
+
+msgid "No speech was recognized."
+msgstr "Nessun parlato riconosciuto."
+
+msgid "OK"
+msgstr "OK"
+
+msgid "Open Notes"
+msgstr "Apri Note"
+
+msgid "Opus"
+msgstr "Opus"
+
+msgid "Pause"
+msgstr "Pausa"
+
+msgid "Pause or Resume"
+msgstr "Metti in pausa o riprendi"
+
+msgid "Play"
+msgstr "Riproduci"
+
+msgid "Play Selection"
+msgstr "Riproduci selezione"
+
+msgid "Play or Pause"
+msgstr "Riproduci o metti in pausa"
+
+msgid "Playback"
+msgstr "Riproduzione"
+
+msgid "Playback Speed"
+msgstr "Velocità di riproduzione"
+
+msgid "Previous 7 Days"
+msgstr "7 giorni precedenti"
+
+msgid "Quit"
+msgstr "Esci"
+
+msgid "Record"
+msgstr "Registra"
+
+msgid "Record From"
+msgstr "Registra da"
+
+msgid "Record, trim, export and share voice notes, lectures and meetings."
+msgstr "Registra, taglia, esporta e condividi note vocali, lezioni e riunioni."
+
+msgid "Recorder"
+msgstr "Registratore"
+
+msgid "Recording"
+msgstr "Registrazione"
+
+msgid "Recording Could Not Start"
+msgstr "Impossibile avviare la registrazione"
+
+msgid "Recording Stopped"
+msgstr "Registrazione interrotta"
+
+msgid "Recording deleted"
+msgstr "Registrazione eliminata"
+
+msgid "Recording trimmed"
+msgstr "Registrazione tagliata"
+
+msgid "Recordings"
+msgstr "Registrazioni"
+
+#, c-format
+msgid "Records from %s"
+msgstr "Registra da %s"
+
+msgid "Remove Selection"
+msgstr "Rimuovi selezione"
+
+msgid "Rename"
+msgstr "Rinomina"
+
+msgid "Rename Recording"
+msgstr "Rinomina registrazione"
+
+msgid "Rename…"
+msgstr "Rinomina…"
+
+msgid "Resume"
+msgstr "Riprendi"
+
+msgid "Save"
+msgstr "Salva"
+
+msgid "Save as Copy"
+msgstr "Salva come copia"
+
+msgid "Saved as a new recording"
+msgstr "Salvata come nuova registrazione"
+
+msgid "Search Recordings"
+msgstr "Cerca registrazioni"
+
+msgid "Search names or transcript words."
+msgstr "Cerca nei nomi o nelle parole trascritte."
+
+msgid "Select the part to keep or remove"
+msgstr "Seleziona la parte da mantenere o rimuovere"
+
+msgid "Send to Notes…"
+msgstr "Invia a Note…"
+
+msgid "Settings"
+msgstr "Impostazioni"
+
+msgid "Share"
+msgstr "Condividi"
+
+msgid "Share…"
+msgstr "Condividi…"
+
+msgid "Show All Recordings"
+msgstr "Mostra tutte le registrazioni"
+
+msgid "Show in Files"
+msgstr "Mostra in File"
+
+msgid "Speed"
+msgstr "Velocità"
+
+msgid "Start a new recording"
+msgstr "Avvia una nuova registrazione"
+
+msgid "Start recording from the selected microphone"
+msgstr "Avvia la registrazione dal microfono selezionato"
+
+msgid "Stop"
+msgstr "Ferma"
+
+msgid "System Default"
+msgstr "Predefinito di sistema"
+
+msgid "Test Input"
+msgstr "Prova ingresso"
+
+msgid "The speech engine stopped unexpectedly"
+msgstr "Il motore vocale si è fermato in modo imprevisto"
+
+msgid "This would remove the whole recording"
+msgstr "Così si rimuove tutta la registrazione"
+
+msgid "Today"
+msgstr "Oggi"
+
+msgid "Today at %H:%M"
+msgstr "Oggi alle %H:%M"
+
+msgid "Transcribe"
+msgstr "Trascrivi"
+
+msgid "Transcribe This Recording"
+msgstr "Trascrivi questa registrazione"
+
+msgid "Transcribing on this computer…"
+msgstr "Trascrizione su questo computer…"
+
+msgid "Transcript"
+msgstr "Trascrizione"
+
+msgid "Transcript copied"
+msgstr "Trascrizione copiata"
+
+msgid "Transcription unavailable"
+msgstr "Trascrizione non disponibile"
+
+msgid "Trim"
+msgstr "Taglia"
+
+msgid "Trim…"
+msgstr "Taglia…"
+
+msgid "Turn the speech into text on this computer"
+msgstr "Trasforma il parlato in testo su questo computer"
+
+msgid "WAV"
+msgstr "WAV"
+
+msgid "Wait for the export or trim to finish before moving Recorder"
+msgstr "Attendi la fine dell'esportazione o del taglio prima di spostare Registratore"
+
+msgid "Wait for the transcript before moving Recorder"
+msgstr "Attendi la trascrizione prima di spostare Registratore"
+
+msgid "Waveform"
+msgstr "Forma d'onda"
+
+msgid "Yesterday"
+msgstr "Ieri"

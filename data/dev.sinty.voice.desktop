@@ -1,6 +1,10 @@
 [Desktop Entry]
 Name=Recorder
+Name[es]=Grabadora
+Name[it]=Registratore
 Comment=Record voice notes and meetings
+Comment[es]=Graba notas de voz y reuniones
+Comment[it]=Registra note vocali e riunioni
 Exec=singularity-voice %U
 Icon=dev.sinty.voice
 Terminal=false
@@ -9,10 +13,14 @@ Categories=AudioVideo;Audio;Recorder;
 X-Sinty-FormFactors=desktop;tablet;phone
 MimeType=x-scheme-handler/sinty-recorder;
 Keywords=voice;memo;record;microphone;meeting;audio;dictaphone;
+Keywords[es]=voz;nota;grabar;micrófono;reunión;audio;dictáfono;
+Keywords[it]=voce;memo;registra;microfono;riunione;audio;dittafono;
 StartupWMClass=dev.sinty.voice
 DBusActivatable=true
 Actions=record;
 
 [Desktop Action record]
 Name=New Recording
+Name[es]=Nueva grabación
+Name[it]=Nuova registrazione
 Exec=singularity-voice --record
